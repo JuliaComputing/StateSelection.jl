@@ -470,6 +470,54 @@ end
 
 function do_bareiss!(M, Mold, is_linear_variables::AbstractVector{Bool},
         is_highest_diff::AbstractVector{Bool}, var_priorities = nothing)
+    return _do_bareiss!(M, Mold, is_linear_variables, is_highest_diff, var_priorities)
+end
+
+"""
+Factor `M` in place. `BitInteger` coefficients use checked arithmetic, which
+throws `OverflowError` once an intermediate minor no longer fits. The
+factorization is then repeated in `BigInt` from a checkpoint of the inputs.
+Each resulting row is divided by the gcd of its entries, which preserves the
+solutions of a homogeneous equation. The inputs are restored if those exact
+rows still do not fit in `T`.
+"""
+function do_bareiss!(M::SparseMatrixCLIL{T, Ti}, Mold,
+        is_linear_variables::AbstractVector{Bool},
+        is_highest_diff::AbstractVector{Bool}, var_priorities = nothing) where {T <: Base.BitInteger, Ti}
+    checkpoint = copy(M)
+    mold_checkpoint = Mold isa SparseMatrixCLIL ? copy(Mold) : nothing
+    try
+        return _do_bareiss!(M, Mold, is_linear_variables, is_highest_diff, var_priorities)
+    catch e
+        e isa OverflowError || rethrow()
+    end
+
+    exact = convert(SparseMatrixCLIL{BigInt, Ti}, checkpoint)
+    # Row swaps must be applied to a scratch copy. `mold_checkpoint` stays
+    # pristine so a failed retry can put the inputs back.
+    exact_mold = mold_checkpoint === nothing ? nothing : copy(mold_checkpoint)
+    local result, reduced
+    try
+        result = _do_bareiss!(exact, exact_mold, is_linear_variables, is_highest_diff, var_priorities)
+        _divexact_row_contents!(exact.row_vals)
+        reduced = convert(SparseMatrixCLIL{T, Ti}, exact)
+    catch err
+        _install_clil!(M, checkpoint)
+        mold_checkpoint === nothing || _install_clil!(Mold, mold_checkpoint)
+        err isa InexactError || rethrow()
+        error("""
+        Bareiss reduction of the integer linear subsystem overflowed `$T`, and \
+        the exact coefficients still do not fit in `$T` after dividing each row \
+        by its gcd.
+        """)
+    end
+    _install_clil!(M, reduced)
+    mold_checkpoint === nothing || _install_clil!(Mold, exact_mold)
+    return result
+end
+
+function _do_bareiss!(M, Mold, is_linear_variables::AbstractVector{Bool},
+        is_highest_diff::AbstractVector{Bool}, var_priorities)
     ctx = BareissContext(is_linear_variables, is_highest_diff, var_priorities)
     update! = BareissContextUpdate(ctx, bareiss_update_virtual_colswap_mtk!)
     bareiss_ops = (noop_colswap, SyncedSwapRows(Mold), update!, bareiss_zero!)
@@ -477,6 +525,28 @@ function do_bareiss!(M, Mold, is_linear_variables::AbstractVector{Bool},
     rank2 = something(ctx.rank2, rank3)
     rank1 = something(ctx.rank1, rank2)
     (rank1, rank2, rank3, ctx.pivots)
+end
+
+function _install_clil!(dest::SparseMatrixCLIL, src::SparseMatrixCLIL)
+    length(dest.nzrows) == length(src.nzrows) ||
+        error("cannot restore a Bareiss matrix with a different number of rows")
+    dest.nzrows .= src.nzrows
+    for i in eachindex(dest.row_cols)
+        dest.row_cols[i] = copy(src.row_cols[i])
+        dest.row_vals[i] = copy(src.row_vals[i])
+    end
+    return dest
+end
+
+"Divide each stored row by the gcd of its entries. `gcd` is non-negative."
+function _divexact_row_contents!(rows::Vector{Vector{BigInt}})
+    for row in rows
+        isempty(row) && continue
+        d = foldl(gcd, row)
+        d <= 1 && continue
+        row .= div.(row, d)
+    end
+    return rows
 end
 
 function force_var_to_zero!(structure::SystemStructure, ils::SparseMatrixCLIL, v::Int)
