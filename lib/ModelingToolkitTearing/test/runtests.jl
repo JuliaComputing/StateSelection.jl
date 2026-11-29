@@ -34,6 +34,23 @@ end
     @test isempty(observables(sys))
 end
 
+@testset "State machine query operators construct symbolic terms" begin
+    @named s1 = System(Equation[], t, [], [])
+
+    for op in (MTKTearing.activeState, MTKTearing.ticksInState, MTKTearing.timeInState, MTKTearing.entry)
+        @test_nowarn op(s1)
+    end
+    @test_throws MethodError MTKTearing.activeState()
+    @test_nowarn MTKTearing.ticksInState()
+    @test_nowarn MTKTearing.timeInState()
+    @test_nowarn MTKTearing.entry()
+
+    @test SU.operation(unwrap(MTKTearing.activeState(s1))) === MTKTearing.activeState
+    @test SU.operation(unwrap(MTKTearing.ticksInState(s1))) === MTKTearing.ticksInState
+    @test SU.operation(unwrap(MTKTearing.timeInState(s1))) === MTKTearing.timeInState
+    @test SU.operation(unwrap(MTKTearing.entry(s1))) === MTKTearing.entry
+end
+
 # https://github.com/SciML/ModelingToolkit.jl/issues/4282
 @testset "`find_eq_solvables!` symbolically removes singular incidences" begin
     @variables x(t) y(t)
