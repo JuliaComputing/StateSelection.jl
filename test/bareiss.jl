@@ -86,7 +86,7 @@ end
         Mold = copy(M)
         before = copy(M)
         before_mold = copy(Mold)
-        @test_throws ErrorException StateSelection.do_bareiss!(M, Mold, masks(4), masks(4))
+        @test_throws OverflowError StateSelection.do_bareiss!(M, Mold, masks(4), masks(4))
         @test M.nzrows == before.nzrows
         @test M.row_cols == before.row_cols
         @test M.row_vals == before.row_vals
