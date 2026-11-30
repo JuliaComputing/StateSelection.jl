@@ -240,6 +240,7 @@ function (qf::MaybeZeroQueryFn)(ex::SymbolicT)
         BSImpl.AddMul(; coeff, dict, variant) && if variant === SU.AddMulVariant.ADD end => begin
             return SU._iszero(coeff) && all(Base.Fix1(query_maybe_zeros, qf), keys(dict))
         end
+        BSImpl.Div(; num) => return query_maybe_zeros(qf, num)
         BSImpl.Term(; f, args) => begin
             if f === (^) || f === sin || f === adjoint || f === LinearAlgebra.dot || f === max || f === min
                 return any(pred, args)

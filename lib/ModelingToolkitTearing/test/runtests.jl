@@ -25,13 +25,36 @@ end
 
 @testset "`maybe_zeros` is respected" begin
     @variables x(t) y(t)
-    @parameters p
+    @parameters p q r
     @mtkcompile sys = System([D(x) ~ y, p * y ~ x], t)
     @test issetequal(unknowns(sys), [x])
     @test issetequal(observables(sys), [y])
     @mtkcompile sys = System([D(x) ~ y, p * y ~ x], t; maybe_zeros = Symbolics.SymbolicT[p])
     @test issetequal(unknowns(sys), [x, y])
     @test isempty(observables(sys))
+
+    # Division (`BSImpl.Div`): https://github.com/JuliaComputing/StateSelection.jl/issues/166
+    @parameters Ixx Iyy Izz Ixy Ixz Iyz
+    qf = MTKTearing.MaybeZeroQueryFn(Set(Symbolics.SymbolicT[Ixy, Ixz, Iyz]))
+    detJ = Ixx * Iyy * Izz - Ixx * Iyz^2 - Iyy * Ixz^2 - Izz * Ixy^2 - 2 * Ixy * Ixz * Iyz
+    @test MTKTearing.query_maybe_zeros(qf, unwrap((Ixy * Iyz + Ixz * Iyy) / detJ))
+    @test MTKTearing.query_maybe_zeros(qf, unwrap(q * ((Ixy * Iyz + Ixz * Iyy) / detJ)))
+    @test !MTKTearing.query_maybe_zeros(qf, unwrap(1 / Ixy))
+    @test !MTKTearing.query_maybe_zeros(qf, unwrap((1 + Ixy) / r))
+    @test !MTKTearing.query_maybe_zeros(qf, unwrap((Ixx * Iyy - Ixy^2) / detJ))
+
+    coeff_zero = (Ixy * Iyz + Ixz * Iyy) / detJ
+    @mtkcompile sys = System([D(x) ~ y, coeff_zero * y ~ x], t)
+    @test issetequal(unknowns(sys), [x])
+    @test issetequal(observables(sys), [y])
+    @mtkcompile sys = System([D(x) ~ y, coeff_zero * y ~ x], t; maybe_zeros = Symbolics.SymbolicT[Ixy, Ixz, Iyz])
+    @test issetequal(unknowns(sys), [x, y])
+    @test isempty(observables(sys))
+
+    coeff_nonzero = (Ixx * Iyy - Ixy^2) / detJ
+    @mtkcompile sys = System([D(x) ~ y, coeff_nonzero * y ~ x], t; maybe_zeros = Symbolics.SymbolicT[Ixy, Ixz, Iyz])
+    @test issetequal(unknowns(sys), [x])
+    @test issetequal(observables(sys), [y])
 end
 
 # https://github.com/SciML/ModelingToolkit.jl/issues/4282
