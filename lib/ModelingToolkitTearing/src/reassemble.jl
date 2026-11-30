@@ -528,6 +528,16 @@ function generate_system_equations!(state::TearingState, neweqs::Vector{Equation
                 else
                     var = substitute(fullvars[iv], total_sub)
                     eq = var ~ rhs
+                    # `var` becomes observed. `contract_variables` recovers the incidence
+                    # of an observed variable from its matched equation, but `var` is
+                    # solved from the whole block, so make every other equation
+                    # incident on `iv` also incident on the variables of the solution.
+                    for e in copy(𝑑neighbors(graph, iv))
+                        e == ieq && continue
+                        for v in new_incidence
+                            add_edge!(graph, e, v)
+                        end
+                    end
                     push!(eq_generator.solved_eqs, eq)
                     push!(eq_generator.solved_vars, iv)
                     block_vars[j] = var
