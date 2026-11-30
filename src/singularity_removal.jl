@@ -505,11 +505,12 @@ function do_bareiss!(M::SparseMatrixCLIL{T, Ti}, Mold,
         _install_clil!(M, checkpoint)
         mold_checkpoint === nothing || _install_clil!(Mold, mold_checkpoint)
         err isa InexactError || rethrow()
-        error("""
+        # Downstream callers, including ModelingToolkit, still catch OverflowError.
+        throw(OverflowError("""
         Bareiss reduction of the integer linear subsystem overflowed `$T`, and \
         the exact coefficients still do not fit in `$T` after dividing each row \
         by its gcd.
-        """)
+        """))
     end
     _install_clil!(M, reduced)
     mold_checkpoint === nothing || _install_clil!(Mold, exact_mold)
