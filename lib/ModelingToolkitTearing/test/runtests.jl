@@ -344,6 +344,18 @@ end
     ) reassemble_alg = MTKTearing.DefaultReassembleAlgorithm(; inline_linear_sccs = true)
 end
 
+@testset "Inline linear SCC is not used when two SCC unknowns are multiplied" begin
+    @variables x(t) y(t) z(t)
+    # The SCC `(y, z)` is linear in `y` and in `z` separately, but not jointly.
+    eqs = [D(x) ~ y - x, z ~ 2 - y, 0 ~ z * y + y - x]
+    reassemble_alg = MTKTearing.DefaultReassembleAlgorithm(; inline_linear_sccs = true)
+    @mtkcompile sys = System(eqs, t) reassemble_alg = reassemble_alg
+    @test isempty(inline_linear_systems(sys))
+    @mtkcompile refsys = System(eqs, t)
+    @test isequal(equations(sys), equations(refsys))
+    @test isequal(observed(sys), observed(refsys))
+end
+
 @testset "`system_subset(::SystemStructure)` subsets `.state_priorities`" begin
     @variables x(t) y(t) [state_priority = 2] z(t) [state_priority = 5]
     @named sys = System([D(x) ~ x, D(y) ~ y, D(z) ~ z], t)

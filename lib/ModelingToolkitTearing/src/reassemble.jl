@@ -921,6 +921,10 @@ function get_linear_scc_linsol(state::TearingState, alg_eqs::Vector{Int},
         b[eqidx] = subber(resid)
     end
 
+    # `lex` checks linearity in one unknown at a time, so a product of two unknowns of the
+    # linear system (`x * y`) passes for both and leaves one of them in the other's
+    # coefficient. The system is only linear if no coefficient contains these unknowns.
+    linsys_vars = Set{SymbolicT}(vars[vars_mask])
     for (varidx, var) in enumerate(vars)
         vars_mask[varidx] || continue
         lex = MTKBase.get_linear_expander_for!(sys, var, true)
@@ -929,6 +933,7 @@ function get_linear_scc_linsol(state::TearingState, alg_eqs::Vector{Int},
             Graphs.has_edge(graph, BipartiteEdge(alg_eqs[eqidx], alg_vars[varidx])) || continue
             p, q, islinear = lex(resid)
             islinear || return nothing
+            SU.query(in(linsys_vars), p) && return nothing
             if !SU._iszero(p)
                 # We're iterating in increasing `varidx` (column index) so we can just `push!`
                 push!(A.row_cols[eqidx], varidx)
