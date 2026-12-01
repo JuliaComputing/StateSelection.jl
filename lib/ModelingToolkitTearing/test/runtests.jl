@@ -180,6 +180,81 @@ end
     @test du[1] ≈ refdu[1]
 end
 
+@testset "Per-site cache avoids clobbering and skips refactorization when A is unchanged" begin
+    A1 = [3.0 1.0; 1.0 4.0]
+    A2 = [5.0 2.0; 1.0 6.0]
+    b1 = [1.0, 2.0]
+    b2 = [3.0, -1.0]
+    site1, site2 = UInt64(101), UInt64(102)
+
+    @test MTKTearing.numeric_ldiv!(copy(A1), copy(b1), site1) ≈ A1 \ b1
+    @test MTKTearing.numeric_ldiv!(copy(A2), copy(b2), site2) ≈ A2 \ b2
+
+    e1 = MTKTearing.get_inline_linsolve_cache(A1, b1, site1)
+    e2 = MTKTearing.get_inline_linsolve_cache(A2, b2, site2)
+    @test e1 !== e2
+    @test e1.initialized && e2.initialized
+
+    # Interleaving site2 must not clobber site1's factorization
+    b1_next = [4.0, -2.0]
+    @test MTKTearing.numeric_ldiv_again!(A1, copy(b1_next), site1) ≈ A1 \ b1_next
+    @test MTKTearing.numeric_ldiv_again!(A2, copy(b1_next), site2) ≈ A2 \ b1_next
+
+    # Calling numeric_ldiv! with unchanged A skips invalidating cache.A (zero allocations)
+    b1_work = copy(b1_next)
+    @test MTKTearing.numeric_ldiv!(A1, b1_work, site1) ≈ A1 \ b1_next
+    @test @allocated(MTKTearing.numeric_ldiv!(A1, b1_work, site1)) == 0
+
+    # End-to-end: two 2x2 inline linear SCCs (one parameter-only A, one state-dependent A)
+    @variables x(t) = 1.0 q(t) = 1.0
+    @variables y(t) = 1.0 z(t) = 1.0 w(t) = 1.0
+    @variables a(t) = 1.0 c(t) = 1.0 d(t) = 1.0
+    @parameters p1 = 2.0 p2 = 3.0
+    reassemble_alg = MTKTearing.DefaultReassembleAlgorithm(;
+        inline_linear_sccs = true, analytical_linear_scc_limit = 0
+    )
+    eqs = [
+        D(x) ~ 2t + 1,
+        # Parameter-only A (3x3 -> reduces to 2x2)
+        (p1 + 1) * y + p2 * z + w ~ 4 + x,
+        4y + 3z + 2w ~ 7,
+        2y + (3 + p1) * z + w ~ 10 - x,
+        # Mixed state/parameter A (3x3 -> reduces to 2x2)
+        (2 + x) * a + x * c + d ~ 5,
+        (4 + x) * a + 3c + p2 * d ~ 8,
+        2x * a + (3 + x) * c + d ~ 11,
+        D(q) ~ 2w + 3z + y + 2d + 3c + a,
+    ]
+    @mtkcompile sys = System(eqs, t) reassemble_alg = reassemble_alg
+    blks = MTKTearing.inline_linear_systems(sys)
+    @test length(blks) == 2
+    @test all(blk -> blk.size == 2, blks)
+    site_ids = [unwrap(last(SU.arguments(unwrap(blk.expression)))) for blk in blks]
+    @test length(unique(site_ids)) == 2
+
+    # the site id is derived from the system, so compiling it again gives the same
+    # observed equations, while the two blocks keep distinct caches
+    @mtkcompile sys2 = System(eqs, t) reassemble_alg = reassemble_alg
+    @test isequal(observed(sys), observed(sys2))
+    site_ids2 = [unwrap(last(SU.arguments(unwrap(blk.expression)))) for blk in MTKTearing.inline_linear_systems(sys2)]
+    @test isequal(site_ids, site_ids2)
+
+    prob = ODEProblem(sys, [], (0.0, 1.0))
+    du = similar(prob.u0)
+    dx_idx = findfirst(isequal(x), unknowns(sys))
+    dq_idx = findfirst(isequal(q), unknowns(sys))
+    for xv in (1.0, 2.5, -0.5)
+        u = zeros(length(prob.u0))
+        u[dx_idx] = xv
+        u[dq_idx] = 1.0
+        prob.f.f(du, u, prob.p, 0.2)
+        yzw = [3.0 3.0 1.0; 4.0 3.0 2.0; 2.0 5.0 1.0] \ [4.0 + xv, 7.0, 10.0 - xv]
+        acd = [2.0 + xv xv 1.0; 4.0 + xv 3.0 3.0; 2.0 * xv 3.0 + xv 1.0] \ [5.0, 8.0, 11.0]
+        @test du[dx_idx] ≈ 2 * 0.2 + 1
+        @test du[dq_idx] ≈ 2 * yzw[3] + 3 * yzw[2] + yzw[1] + 2 * acd[3] + 3 * acd[2] + acd[1]
+    end
+end
+
 @testset "`numeric_ldiv!` solves in place and stays rank tolerant" begin
     A = [2.0 1.0; 1.0 3.0]
     b = [1.0, 2.0]
@@ -237,6 +312,17 @@ end
         A, b = T[2 1; 1 3], T[1, 2]
         MTKTearing.numeric_ldiv!(copy(A), copy(b))
         @inferred MTKTearing.get_inline_linsolve_cache(A, b)
+        # per-site entries too, and the entry type is the concrete one a new cache has
+        for site in (UInt64(1), UInt64(7))
+            MTKTearing.numeric_ldiv!(copy(A), copy(b), site)
+            entry = @inferred MTKTearing.get_inline_linsolve_cache(A, b, site)
+            @test entry isa MTKTearing.InlineLinsolveCacheEntry
+            @test isconcretetype(typeof(entry))
+        end
+        # the generated code passes views of the diffcache buffers
+        Av, bv = view(A, :, :), view(b, :)
+        MTKTearing.numeric_ldiv!(copy(Av), copy(bv), UInt64(3))
+        @inferred MTKTearing.get_inline_linsolve_cache(Av, bv, UInt64(3))
     end
 end
 
@@ -367,9 +453,9 @@ include("enzyme.jl")
     @test blk.size == 2
     @test length(blk.variables) == blk.size
     @test issubset(blk.variables, Set([y, z, w]))
-    # the retained expression is the solve term `A \ b`
+    # the retained expression is the solve term `A \ b` (with solve-site id)
     @test SU.operation(unwrap(blk.expression)) === MTKTearing.INLINE_LINEAR_SCC_OP
-    @test length(SU.arguments(unwrap(blk.expression))) == 2
+    @test length(SU.arguments(unwrap(blk.expression))) == 3
 
     # a system with no inline linear solve yields no blocks
     @mtkcompile sys2 = System([D(x) ~ x], t)

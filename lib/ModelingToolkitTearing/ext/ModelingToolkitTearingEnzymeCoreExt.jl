@@ -44,9 +44,9 @@ function check_activity(A, b, W)
     return nothing
 end
 
-function solve_and_warn_if_singular!(A, b)
-    MTKTearing.numeric_ldiv!(A, b)
-    if MTKTearing.inline_linsolve_fell_back(A, b)
+function solve_and_warn_if_singular!(A, b, site_id::UInt64 = UInt64(0))
+    MTKTearing.numeric_ldiv!(A, b, site_id)
+    if MTKTearing.inline_linsolve_fell_back(A, b, site_id)
         @warn """
         Differentiating an inline linear solve with a singular matrix. The solve returned \
         the minimum norm least squares solution, and the derivative is computed as if the \
@@ -57,17 +57,24 @@ function solve_and_warn_if_singular!(A, b)
 end
 
 function EnzymeRules.forward(
-        config::EnzymeRules.FwdConfig, ::NumericLdiv, RT::Type, A::RealMatrix, b::RealVector
+        config::EnzymeRules.FwdConfig, fn::NumericLdiv, RT::Type, A::RealMatrix, b::RealVector
+    )
+    return EnzymeRules.forward(config, fn, RT, A, b, Const(UInt64(0)))
+end
+
+function EnzymeRules.forward(
+        config::EnzymeRules.FwdConfig, ::NumericLdiv, RT::Type, A::RealMatrix, b::RealVector,
+        site_id::Const{UInt64}
     )
     W = Val(EnzymeRules.width(config))
     check_activity(A, b, W)
-    solve_and_warn_if_singular!(A.val, b.val)
+    solve_and_warn_if_singular!(A.val, b.val, site_id.val)
     if !isconstant(b, W)
         for (i, db) in enumerate(shadows(b, W))
             isconstant(A, W) || mul!(db, shadows(A, W)[i], b.val, -1, 1)
             # nothing else is solved between the primal and its tangents, so they share
             # its factorization
-            MTKTearing.numeric_ldiv_again!(A.val, db)
+            MTKTearing.numeric_ldiv_again!(A.val, db, site_id.val)
         end
     end
     primal = EnzymeRules.needs_primal(config)
@@ -86,14 +93,21 @@ function EnzymeRules.forward(
 end
 
 function EnzymeRules.augmented_primal(
-        config::EnzymeRules.RevConfig, ::NumericLdiv, RT::Type, A::RealMatrix, b::RealVector
+        config::EnzymeRules.RevConfig, fn::NumericLdiv, RT::Type, A::RealMatrix, b::RealVector
+    )
+    return EnzymeRules.augmented_primal(config, fn, RT, A, b, Const(UInt64(0)))
+end
+
+function EnzymeRules.augmented_primal(
+        config::EnzymeRules.RevConfig, ::NumericLdiv, RT::Type, A::RealMatrix, b::RealVector,
+        site_id::Const{UInt64}
     )
     W = Val(EnzymeRules.width(config))
     check_activity(A, b, W)
     # `A` is a scratch buffer that the caller refills before the reverse pass runs, so the
     # tape needs its own copy. It is stored transposed, ready for the adjoint solve.
     tape = isconstant(b, W) ? nothing : (permutedims(A.val), similar(b.val))
-    solve_and_warn_if_singular!(A.val, b.val)
+    solve_and_warn_if_singular!(A.val, b.val, site_id.val)
     tape === nothing || copyto!(tape[2], b.val)
     primal = EnzymeRules.needs_primal(config) ? b.val : nothing
     shadow = if !EnzymeRules.needs_shadow(config)
@@ -107,10 +121,18 @@ function EnzymeRules.augmented_primal(
 end
 
 function EnzymeRules.reverse(
-        config::EnzymeRules.RevConfig, ::NumericLdiv, RT::Type, tape, A::RealMatrix,
+        config::EnzymeRules.RevConfig, fn::NumericLdiv, RT::Type, tape, A::RealMatrix,
         b::RealVector
     )
-    tape === nothing && return (nothing, nothing)
+    EnzymeRules.reverse(config, fn, RT, tape, A, b, Const(UInt64(0)))
+    return (nothing, nothing)
+end
+
+function EnzymeRules.reverse(
+        config::EnzymeRules.RevConfig, ::NumericLdiv, RT::Type, tape, A::RealMatrix,
+        b::RealVector, site_id::Const{UInt64}
+    )
+    tape === nothing && return (nothing, nothing, nothing)
     At, x = tape
     W = Val(EnzymeRules.width(config))
     for (i, db) in enumerate(shadows(b, W))
@@ -118,10 +140,11 @@ function EnzymeRules.reverse(
         # holds x̄ is the one that has to end up holding it. The cache has seen other
         # solves since the primal, so the first of a batch factorizes `At` and the rest
         # reuse that.
-        i == 1 ? MTKTearing.numeric_ldiv!(At, db) : MTKTearing.numeric_ldiv_again!(At, db)
+        i == 1 ? MTKTearing.numeric_ldiv!(At, db, site_id.val) :
+                 MTKTearing.numeric_ldiv_again!(At, db, site_id.val)
         isconstant(A, W) || mul!(shadows(A, W)[i], db, transpose(x), -1, 1)
     end
-    return (nothing, nothing)
+    return (nothing, nothing, nothing)
 end
 
 end

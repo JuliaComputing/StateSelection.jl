@@ -23,9 +23,9 @@ struct InlineLinearSystem
     """
     variables::Vector{SymbolicT}
     """
-    The symbolic solve expression `A \\ b` (its `arguments` are the coefficient
-    matrix `A` and the right-hand side `b`), retained so callers can inspect or
-    numerically evaluate `A`, e.g. to check its conditioning.
+    The symbolic solve expression `A \\ b` (its `arguments` start with the coefficient
+    matrix `A`, the right-hand side `b`, and the solve-site id), retained so callers can
+    inspect or numerically evaluate `A`, e.g. to check its conditioning.
     """
     expression::SymbolicT
 end
