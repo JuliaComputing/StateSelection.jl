@@ -44,6 +44,27 @@ import ModelingToolkitBase as MTKBase
     end
 end
 
+@testset "Inline linear SCCs without an independent variable, with an input" begin
+    @variables x y z u [input = true]
+    @named sys = System([z*x + (z + 1)*y ~ u, (z - 1)*x + z*y ~ 0, z^2 ~ 4], nothing)
+    alg = ModelingToolkit.SimpleNonlinearSolve.SimpleNewtonRaphson()
+    for limit in (0, 2)
+        reassemble_alg = MTKTearing.DefaultReassembleAlgorithm(;
+            inline_linear_sccs = true, analytical_linear_scc_limit = limit)
+        ss = mtkcompile(sys; inputs = [u], reassemble_alg)
+        @test MTKBase.get_iv(ss) === nothing
+        @test isequal(MTKBase.inputs(ss), [u])
+        @test isequal(unknowns(ss), [z])
+        @test length(MTKTearing.inline_linear_systems(ss)) == 1
+        for input in (1.0, 2.0)
+            defaults = [x => 0.0, y => 0.0, z => 1.5, u => input]
+            sol = solve(NonlinearProblem(ss, defaults), alg; abstol = 1.0e-10)
+            @test ModelingToolkit.SciMLBase.successful_retcode(sol)
+            @test sol[[x, y, z]] ≈ [2input, -input, 2.0] atol = 1.0e-8
+        end
+    end
+end
+
 @testset "`InferredDiscrete` validation" begin
     k = ShiftIndex()
     @variables x(t) y(t)
