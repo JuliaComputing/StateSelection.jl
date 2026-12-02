@@ -485,7 +485,8 @@ function generate_system_equations!(state::TearingState, neweqs::Vector{Equation
             isempty(vscc) && continue
         end
 
-        # Inline linear SCCs pass is only valid on continuous systems. We check if the
+        # Inline linear SCCs are supported on non-discrete systems, including systems
+        # without an independent variable. We check if the
         # current SCC is algebraic and if the algebraic equations are linear in the
         # algebraic variables.
         linsol_result = nothing
@@ -1627,7 +1628,10 @@ $TYPEDFIELDS
     """
     Whether SCCs which are linear systems of the associated variables should be
     handled using inline linear solves via `LinearSolve.jl`. By default, such
-    SCCs generate algebraic equations.
+    SCCs generate algebraic equations. This opt-in also applies to systems without
+    an independent variable, allowing linear SCCs to be eliminated before constructing
+    a `NonlinearProblem`. Leave it disabled to retain those blocks for a solver such
+    as `SCCNonlinearProblem`. Discrete systems do not support this option.
     """
     inline_linear_sccs::Bool = false
     """
