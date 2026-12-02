@@ -185,7 +185,7 @@ Keyword arguments:
 - `state_priority`: a function taking the index of a variable and returning its priority.
   Higher priority variables are more likely to be chosen as states.
 - `preferred_states_threshold`: opt-in, defaults to `nothing` (no change). When set to a
-  number `k` (and `state_priority` is given), every variable with priority `>= k` that is
+  real number `k` (and `state_priority` is given), every variable with priority `>= k` that is
   never differentiated gets a derivative before index reduction (see
   [`differentiate_preferred!`](@ref)), so that it can be chosen as a state. Dummy derivatives
   are then selected by priority over whole blocks of differentiated equations (see
@@ -196,6 +196,9 @@ Keyword arguments:
 function dummy_derivative_graph!(state::TransformationState, jac = nothing;
         state_priority = nothing, log = Val(false),
         preferred_states_threshold = nothing, kwargs...)
+    if preferred_states_threshold !== nothing && !(preferred_states_threshold isa Real)
+        throw(ArgumentError("preferred_states_threshold must be a real number or nothing"))
+    end
     state.structure.solvable_graph === nothing && find_solvables!(state; kwargs...)
     complete!(state.structure)
     present_vars = ()

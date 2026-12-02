@@ -6,6 +6,19 @@ using Test
 include("bareiss.jl")
 include("carpanzano_tearing.jl")
 
+# No structure is needed: invalid arguments must fail before accessing or mutating it.
+struct ThresholdValidationState <: SSel.TransformationState{Int} end
+
+@testset "preferred_states_threshold validation" begin
+    for threshold in (:a, "10", 1 + 2im), priority in (nothing, _ -> 0)
+        for args in ((), (nothing,))
+            @test_throws ArgumentError("preferred_states_threshold must be a real number or nothing") SSel.dummy_derivative_graph!(
+                ThresholdValidationState(), args...;
+                state_priority = priority, preferred_states_threshold = threshold)
+        end
+    end
+end
+
 @testset "`get_new_mm`" begin
     mm = SSel.CLIL.SparseMatrixCLIL(
         [

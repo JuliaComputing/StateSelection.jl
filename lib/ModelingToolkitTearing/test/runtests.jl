@@ -424,6 +424,29 @@ end
     @test issetequal(states(mtkcompile(sys; preferred_states_threshold = 10)), [sB, vB])
 end
 
+@testset "An unreached preferred_states_threshold preserves the cartesian pendulum" begin
+    @variables x(t) y(t) z(t) w(t) T(t)
+    @parameters g = 9.81 L = 1.0
+    eqs = [D(x) ~ z, D(y) ~ w, D(z) ~ T * x,
+           D(w) ~ T * y - g, x^2 + y^2 ~ L^2]
+    @named sys = System(eqs, t)
+    default = mtkcompile(sys)
+    states(csys) = Set(u for (u, eq) in zip(unknowns(csys), equations(csys))
+                       if ModelingToolkit.isdiffeq(eq))
+    @test issetequal(states(default), [y, z])
+    @test length(unknowns(default)) == length(equations(default)) == 5
+    for threshold in (nothing, 10, 10.0, 10 // 1)
+        compiled = mtkcompile(sys; preferred_states_threshold = threshold)
+        @test isequal(states(compiled), states(default))
+        @test isequal(unknowns(compiled), unknowns(default))
+        @test isequal(equations(compiled), equations(default))
+    end
+    for threshold in (:a, "10", 1 + 2im)
+        @test_throws ArgumentError("preferred_states_threshold must be a real number or nothing") mtkcompile(
+            sys; preferred_states_threshold = threshold)
+    end
+end
+
 @testset "`rm_eqs_vars!` does not require calling `complete`" begin
     @variables x(t) y(t)
     @named sys = System([D(x) ~ 2x + 1, D(y) ~ 2y + 1], t)
