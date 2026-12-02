@@ -808,6 +808,43 @@ end
     @test Set(unknowns(sys)) == Set([e, c, d])
 end
 
+@testset "Inline linear SCCs keep the incidence of variables they make observed" begin
+    # The jacobian sparsity of a torn system is read off the tearing graph. A variable
+    # solved by an inline linear SCC and made observed must leave behind its dependencies
+    # in the equations that use it, e.g. `D(x) ~ xˍt` with `xˍt` a function of `x` and `y`,
+    # including the block's own equations, e.g. `b ~ -2a` with `a` torn in case 3.
+    @variables x(t) y(t) a(t) b(t)
+    @variables z(t)[1:3]
+    A = [1 0.3 0.2; 0.1 1 0.4; 0.2 0.1 1]
+    cases = [
+        [D(x) + 0.5D(y) ~ y - x, D(y) + 0.5D(x) ~ x - y],
+        [sum(A[i, j] * D(z[j]) for j in 1:3) ~ -z[i] + z[mod1(i + 1, 3)]^2 for i in 1:3],
+        [D(x) ~ b, a + 0.5b ~ 0, 0.3a - b ~ cos(x)],
+    ]
+    # `analytical_linear_scc_limit = 0` sends blocks larger than 1x1 through `LinearSolve`
+    @testset "case $i, analytical_linear_scc_limit = $limit" for (i, eqs) in enumerate(cases), limit in (0, 2)
+        ralg = MTKTearing.DefaultReassembleAlgorithm(;
+            inline_linear_sccs = true, analytical_linear_scc_limit = limit
+        )
+        sys = mtkcompile(System(eqs, t; name = :sys); reassemble_alg = ralg)
+        @test !isempty(observed(sys))
+        if i == 2 && limit == 0
+            @test !isempty(inline_linear_systems(sys))
+        end
+        S = MTKBase.jacobian_sparsity(sys)
+        prob = ODEProblem(
+            sys, Dict(u => 0.3 for u in unknowns(sys)), (0.0, 1.0); build_initializeprob = false
+        )
+        u = collect(range(0.5; step = 0.25, length = length(prob.u0)))
+        J = ForwardDiff.jacobian(u) do u
+            du = similar(u)
+            prob.f(du, u, prob.p, 0.1)
+            du
+        end
+        @test all(S .| iszero.(J))
+    end
+end
+
 @testset "`TearingState` ignores `MTK.HOMOTOPY_LAMBDA`" begin
     @variables x(t)
     @named sys = System([D(x) ~ x * MTKBase.HOMOTOPY_LAMBDA], t, [x], [])
