@@ -716,6 +716,8 @@ function safe_ldiv(A, b)
     # are equal share one. `numeric_ldiv!` writes its solution into `b`, so solve a copy,
     # or every later solve on the buffer reads this solution as its right-hand side. `A`
     # needs no copy, since `numeric_ldiv!` only reads it.
+    # Keep the copy here, not in `solve_into!`: the Enzyme rules call `numeric_ldiv!`
+    # directly and rely on it overwriting `b` with the primal and derivative solutions.
     return numeric_ldiv!(A, copy(b))
 end
 
