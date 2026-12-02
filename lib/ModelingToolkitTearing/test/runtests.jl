@@ -233,10 +233,29 @@ end
 
     # the cache lookup has to infer concretely, or the solve after it is a runtime
     # dispatch, which `juliac --trim` cannot compile
-    for T in (Float64, ForwardDiff.Dual{Nothing, Float64, 1})
-        A, b = T[2 1; 1 3], T[1, 2]
-        MTKTearing.numeric_ldiv!(copy(A), copy(b))
-        @inferred MTKTearing.get_inline_linsolve_cache(A, b)
+    # Use the allocators installed by `get_linear_scc_linsol`, including their Dual
+    # views, rather than approximating the emitted buffers with Matrix/Vector inputs.
+    allocators = only(filter(
+        buf -> buf isa AbstractVector{<:MTKBase.DiffCacheAllocatorAPIWrapper}, prob.p.caches))
+    # Parameter storage need not preserve the order in which caches were added.
+    A_allocator = only(filter(a -> length(MTKBase.get_tmp(a.cache, 0.5)) == 4, allocators))
+    b_allocator = only(filter(a -> length(MTKBase.get_tmp(a.cache, 0.5)) == 2, allocators))
+    for reference in (0.5, ForwardDiff.Dual{Nothing}(0.5, 1.0))
+        A = A_allocator(reference, (2, 2))
+        b = b_allocator(reference, (2,))
+        A .= [2 1; 1 3]
+        b .= [1, 2]
+        # Cover both the raw buffers and the copied RHS passed by `safe_ldiv`.
+        for rhs_buffer in (b, copy(b))
+            @test isconcretetype(Base.promote_op(
+                MTKTearing.new_inline_linsolve_cache, typeof(A), typeof(rhs_buffer)))
+            # A fresh task checks both cache creation and an existing Dict entry.
+            fetch(Threads.@spawn begin
+                @inferred MTKTearing.get_inline_linsolve_cache(A, rhs_buffer)
+                @inferred MTKTearing.get_inline_linsolve_cache(A, rhs_buffer)
+                @test MTKTearing.numeric_ldiv!(A, rhs_buffer) ≈ [0.2, 0.6]
+            end)
+        end
     end
 end
 
