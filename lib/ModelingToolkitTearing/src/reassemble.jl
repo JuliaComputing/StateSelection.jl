@@ -528,13 +528,10 @@ function generate_system_equations!(state::TearingState, neweqs::Vector{Equation
                 else
                     var = substitute(fullvars[iv], total_sub)
                     eq = var ~ rhs
-                    # `var` becomes observed. `contract_variables` recovers the incidence
-                    # of an observed variable from its matched equation, but `var` is
-                    # solved from the whole block, so make every other equation
-                    # incident on `iv` also incident on the variables of the solution.
-                    # This includes the block's own equations: a variable eliminated by
-                    # `__reduce_linear_system!` (e.g. `b ~ -2a`) reaches `var`'s
-                    # dependencies only through its matched equation.
+                    # `var` becomes observed, but `contract_variables` finds dependencies
+                    # only through matched equations, not the block solve. So add the
+                    # solution's variables to every other equation incident on `iv`,
+                    # including the block's own (e.g. `b ~ -2a`).
                     for e in copy(𝑑neighbors(graph, iv))
                         e == ieq && continue
                         for v in new_incidence
