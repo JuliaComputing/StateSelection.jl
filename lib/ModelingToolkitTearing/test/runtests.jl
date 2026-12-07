@@ -1,4 +1,6 @@
 using Test
+using OrdinaryDiffEqRosenbrock
+import SciMLBase
 using ModelingToolkitTearing
 import ModelingToolkitTearing as MTKTearing
 using ModelingToolkit
@@ -411,9 +413,9 @@ end
     @test length(unknowns(compiled)) == length(equations(compiled))
 end
 
-@testset "`preferred_states_threshold` makes preferred variables states" begin
-    # `sB` is an offset copy of the state `s` and is never differentiated itself, so
-    # by default `s` and `v` are chosen whatever the priorities of `sB` and `vB`.
+@testset "Preferred states cannot force additional differentiation" begin
+    # `vB` has no derivative in the ordinary Pantelides prolongation. A preference
+    # must not force a derivative solely to make that algebraic coordinate eligible.
     @variables s(t) v(t) a(t) sB(t) [state_priority = 10] vB(t) [state_priority = 10]
     @parameters c = 1.0 k = 2.0
     eqs = [D(s) ~ v, D(v) ~ a, a ~ -k * s, sB ~ s - c, vB ~ D(sB)]
@@ -421,7 +423,21 @@ end
     states(csys) = Set(u for (u, eq) in zip(unknowns(csys), equations(csys))
                        if ModelingToolkit.isdiffeq(eq))
     @test issetequal(states(mtkcompile(sys)), [s, v])
-    @test issetequal(states(mtkcompile(sys; preferred_states_threshold = 10)), [sB, vB])
+    preferred = states(mtkcompile(sys; preferred_states_threshold = 10))
+    @test length(preferred) == 2
+    @test vB ∉ preferred
+    for symbolic in (false, true), threshold in (nothing, 10, 11)
+        compiled = mtkcompile(sys; preferred_states_threshold = threshold,
+            allow_symbolic = symbolic)
+        @test length(states(compiled)) == 2
+        sol = solve(ODEProblem(compiled, [s => 1.0, v => 0.0, a => -2.0,
+                sB => 0.0, vB => 0.0], (0.0, 0.1)), Rodas5P();
+            abstol = 1e-9, reltol = 1e-9, saveat = 0.01,
+            initializealg = SciMLBase.CheckInit())
+        @test SciMLBase.successful_retcode(sol)
+        @test sol[s] ≈ cos.(sqrt(2) .* sol.t) atol = 1e-7
+        @test sol[sB] ≈ sol[s] .- 1 atol = 1e-7
+    end
 end
 
 @testset "An unreached preferred_states_threshold preserves the cartesian pendulum" begin
@@ -435,14 +451,39 @@ end
                        if ModelingToolkit.isdiffeq(eq))
     @test issetequal(states(default), [y, z])
     @test length(unknowns(default)) == length(equations(default)) == 5
-    for threshold in (nothing, 10, 10.0, 10 // 1)
+    # Exercise the structural pass before reassembly, so equal compiled sizes
+    # cannot hide additional prolongation.
+    baseline_ts = TearingState(sys)
+    baseline_result, _ = StateSelection.dummy_derivative_graph!(baseline_ts)
+    for threshold in (0, 10)
+        ts = TearingState(sys)
+        result, _ = StateSelection.dummy_derivative_graph!(ts;
+            state_priority = _ -> 0, preferred_states_threshold = threshold)
+        @test isequal(collect(ts.structure.eq_to_diff), collect(baseline_ts.structure.eq_to_diff))
+        @test isequal(collect(ts.structure.var_to_diff), collect(baseline_ts.structure.var_to_diff))
+        @test count(x -> x isa StateSelection.SelectedState, result.var_eq_matching) ==
+            count(x -> x isa StateSelection.SelectedState, baseline_result.var_eq_matching) == 2
+    end
+    initial = [x => 0.6, y => -0.8, z => 0.0, w => 0.0, T => -7.848]
+    reference_sol = solve(ODEProblem(default, initial, (0.0, 0.1)), Rodas5P();
+        abstol = 1e-9, reltol = 1e-9, saveat = 0.01,
+            initializealg = SciMLBase.CheckInit())
+    @test SciMLBase.successful_retcode(reference_sol)
+    for threshold in (nothing, 0, 10)
         compiled = mtkcompile(sys; preferred_states_threshold = threshold)
         @test isequal(states(compiled), states(default))
         @test isequal(unknowns(compiled), unknowns(default))
         @test isequal(equations(compiled), equations(default))
+        sol = solve(ODEProblem(compiled, initial, (0.0, 0.1)), Rodas5P();
+            abstol = 1e-9, reltol = 1e-9, saveat = 0.01,
+            initializealg = SciMLBase.CheckInit())
+        @test SciMLBase.successful_retcode(sol)
+        for variable in (x, y, z, w, T)
+            @test sol[variable] ≈ reference_sol[variable] atol = 1e-7 rtol = 1e-7
+        end
     end
-    for threshold in (:a, "10", 1 + 2im)
-        @test_throws ArgumentError("preferred_states_threshold must be a real number or nothing") mtkcompile(
+    for threshold in (:a, "10", 1 + 2im, 10.0, 10 // 1)
+        @test_throws ArgumentError("preferred_states_threshold must be an integer or nothing") mtkcompile(
             sys; preferred_states_threshold = threshold)
     end
 end
