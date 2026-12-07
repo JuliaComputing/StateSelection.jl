@@ -158,3 +158,18 @@ JULIA_DEPOT_PATH="$TMPDIR/depot:" julia --project=lib/ModelingToolkitTearing -e 
 
 The temporary Pkg.develop source entry and subpackage manifest were excluded from
 the commit. No global packages or repository publication were needed.
+
+## Step 2: promotion planning and diagnostics
+
+Promotion is now planned without mutating the derivative graph. An incremental
+full-row matching reserves proposed state variables as unmatched, in decreasing
+priority order. If removing a candidate prevents an augmenting path for its row,
+the corresponding structural block is saturated and that candidate is surplus.
+This is stronger than counting freedom across a connected component: an unrelated
+velocity cannot justify two preferred copies of the same position. Ties retain
+the lower variable index. This guard is structural, not a numeric rank proof.
+
+Each eligible algebraic preference skipped by the planner receives one diagnostic
+with its variable name and one of `surplus`, `not differentiable`, or
+`not provably invertible`. Variables already differentiated need no promotion.
+The threshold adapter remains localized for the later selection-level change.

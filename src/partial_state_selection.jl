@@ -226,35 +226,84 @@ function preferred_coordinate_coefficients(state::TransformationState, eq, vars,
     return vec(J)
 end
 
+# Backends can print symbolic names without teaching the structural layer about symbols.
+preferred_variable_name(state, v) = string(state.fullvars[v])
+
+function preferred_promotion_diagnostic(state, v, reason)
+    @info "Preferred variable $(preferred_variable_name(state, v)) was not promoted: $reason"
+end
+
+# Greedily reserve unmatched variables in priority order. An unsuccessful augmenting
+# path identifies a saturated structural block, even when that block is embedded in
+# a larger connected system with unrelated free states. No derivatives are added here.
+function guard_preferred_surplus(state, plans, priority)
+    isempty(plans) && return plans
+    graph = state.structure.graph
+    matching = Matching(ndsts(graph))
+    forbidden = BitSet()
+    colors = falses(ndsts(graph))
+    for e in 1:nsrcs(graph)
+        isempty(𝑠neighbors(graph, e)) && continue
+        fill!(colors, false)
+        construct_augmenting_path!(matching, graph, e, _ -> true, colors) ||
+            throw(InvalidSystemException("Cannot promote preferred states in a structurally singular incidence graph"))
+    end
+    accepted = eltype(plans)[]
+    for plan in sort(plans; by = p -> (priority(p[1]), -p[1]), rev = true)
+        v = plan[1]
+        push!(forbidden, v)
+        e = matching[v]
+        if e isa Int
+            saved = copy(matching)
+            matching[v] = unassigned
+            fill!(colors, false)
+            if !construct_augmenting_path!(matching, graph, e, w -> !(w in forbidden), colors)
+                matching = saved
+                delete!(forbidden, v)
+                preferred_promotion_diagnostic(state, v, "surplus")
+                continue
+            end
+        end
+        push!(accepted, plan)
+    end
+    return accepted
+end
+
 """
-Prolong certified affine coordinate rows only. Every accepted row introduces
-exactly one derivative and one equation. Uncertified/nonlinear rows are skipped.
-This is a conservative opt-in experiment, not a general index guarantee.
+Plan affine coordinate promotion, reserve structural freedom in priority order,
+and only then differentiate. Uncertified coordinates retain default selection.
 """
 function balanced_preferred!(state, jac, priority, threshold; kwargs...)
     s = state.structure
-    is_only_discrete(s) && return
+    plans = Tuple{Int,Int}[]
     for v in 1:ndsts(s.graph)
         s.var_to_diff[v] === nothing || continue
         invview(s.var_to_diff)[v] === nothing || continue
         priority(v) >= threshold || continue
-        candidates = sort(collect(𝑑neighbors(s.graph, v));
-            by = e -> (length(𝑠neighbors(s.graph, e)), e))
-        for e in candidates
-            s.eq_to_diff[e] === nothing || continue
-            vars = collect(𝑠neighbors(s.graph, e))
-            others = filter(!=(v), vars)
-            isempty(others) && continue
-            all(w -> s.var_to_diff[w] !== nothing, others) || continue
-            # Do not prolong dynamics: the other entries must be base states.
-            all(w -> invview(s.var_to_diff)[w] === nothing, others) || continue
-            coeffs = preferred_coordinate_coefficients(state, e, vars, jac)
-            coeffs === nothing && continue
-            all(!iszero, coeffs) || continue
-            var_derivative!(state, v)
-            eq_derivative!(state, e; kwargs...)
-            break
+        reason = "not differentiable"
+        if !is_only_discrete(s)
+            candidates = sort(collect(𝑑neighbors(s.graph, v));
+                by = e -> (length(𝑠neighbors(s.graph, e)), e))
+            for e in candidates
+                s.eq_to_diff[e] === nothing || continue
+                vars = collect(𝑠neighbors(s.graph, e))
+                others = filter(!=(v), vars)
+                isempty(others) && continue
+                all(w -> s.var_to_diff[w] !== nothing, others) || continue
+                all(w -> invview(s.var_to_diff)[w] === nothing, others) || continue
+                reason = "not provably invertible"
+                coeffs = preferred_coordinate_coefficients(state, e, vars, jac)
+                coeffs === nothing && continue
+                all(!iszero, coeffs) || continue
+                push!(plans, (v,e))
+                break
+            end
         end
+        any(p -> p[1] == v, plans) || preferred_promotion_diagnostic(state, v, reason)
+    end
+    for (v,e) in guard_preferred_surplus(state, plans, priority)
+        var_derivative!(state, v)
+        eq_derivative!(state, e; kwargs...)
     end
     return nothing
 end

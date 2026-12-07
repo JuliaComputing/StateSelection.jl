@@ -167,3 +167,19 @@ end
         @test fallback.rows == rows
     end
 end
+
+@testset "Surplus is removed before prolongation" begin
+    # An unrelated velocity state must not provide capacity to select two copies
+    # of the same position. Higher priority wins even if its index is larger.
+    rows = [Dict(2=>1,3=>-1), Dict(4=>1,1=>1),
+        Dict(5=>1,1=>-1), Dict(6=>1,1=>-1)]
+    s = preference_state(deepcopy(rows),6,[(1,2),(3,4)])
+    jac(es,vs) = [get(s.rows[e],v,0) for e in es,v in vs]
+    @test_logs (:info, r"Preferred variable 5 was not promoted: surplus") begin
+        SSel.dummy_derivative_graph!(s,jac; state_priority=v->v==6 ? 20 : v==5 ? 10 : 0,
+            preferred_states_threshold=10,balanced_preferred_states=true)
+    end
+    @test s.structure.var_to_diff[5] === nothing
+    @test s.structure.var_to_diff[6] !== nothing
+    @test length(s.rows) == length(rows)+1
+end
