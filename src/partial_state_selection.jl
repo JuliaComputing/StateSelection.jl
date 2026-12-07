@@ -182,12 +182,16 @@ Run [`pantelides!`](@ref) on `state` and then select dummy derivatives with
 Other keyword arguments are forwarded to [`find_solvables!`](@ref) and [`pantelides!`](@ref).
 
 Keyword arguments:
+- `balanced_preferred_states`: experimental Boolean (default `false`). With a
+  threshold, prolong certified affine coordinate definitions once; uncertified
+  coordinates fall back to ordinary selection. Requires a constant-coefficient
+  backend certificate or the exact integer Jacobian callback.
 - `state_priority`: a function taking the index of a variable and returning its priority.
   Higher priority variables are more likely to be chosen as states.
 - `preferred_states_threshold`: opt-in integer threshold, defaults to `nothing`.
   Enables block-level dummy selection among candidates exposed by ordinary Pantelides.
-  It never adds derivatives to make a preferred variable eligible: priorities are best
-  effort, and algebraic coordinates without derivatives cannot become states this way.
+  With balanced_preferred_states=false it never adds derivatives: priorities are
+  best effort among existing differentiated candidates.
   Any threshold enables block selection, even if no priority reaches it.
   After type validation, the value is currently only checked against `nothing`.
   Symbolic solvability is independent: downstream `allow_symbolic = true` may be needed
@@ -195,18 +199,64 @@ Keyword arguments:
 """
 function dummy_derivative_graph!(state::TransformationState, jac = nothing;
         state_priority = nothing, log = Val(false),
-        preferred_states_threshold = nothing, kwargs...)
+        preferred_states_threshold = nothing, balanced_preferred_states::Bool = false, kwargs...)
     if preferred_states_threshold !== nothing && !(preferred_states_threshold isa Integer)
         throw(ArgumentError("preferred_states_threshold must be an integer or nothing"))
     end
     state.structure.solvable_graph === nothing && find_solvables!(state; kwargs...)
     complete!(state.structure)
+    if balanced_preferred_states && preferred_states_threshold !== nothing && state_priority !== nothing
+        balanced_preferred!(state, jac, state_priority, preferred_states_threshold; kwargs...)
+    end
     var_eq_matching = complete(pantelides!(state; kwargs...))
     # NOTE: `get_mm` must be queried after `pantelides!`, which extends the
     # linear subsystem matrix with differentiated rows (`eq_derivative!`).
     dummy_derivative_graph!(
         state.structure, var_eq_matching, jac, state_priority, log; mm = get_mm(state),
         priority_blocks = preferred_states_threshold !== nothing)
+end
+
+# A backend may certify constant coefficients more broadly than the integer
+# Jacobian callback. `nothing` means unknown, and must cause fallback.
+function preferred_coordinate_coefficients(state::TransformationState, eq, vars, jac)
+    jac === nothing && return nothing
+    J = jac([eq], vars)
+    J === nothing && return nothing
+    all(x -> x isa Integer, J) || return nothing
+    return vec(J)
+end
+
+"""
+Prolong certified affine coordinate rows only. Every accepted row introduces
+exactly one derivative and one equation. Uncertified/nonlinear rows are skipped.
+This is a conservative opt-in experiment, not a general index guarantee.
+"""
+function balanced_preferred!(state, jac, priority, threshold; kwargs...)
+    s = state.structure
+    is_only_discrete(s) && return
+    for v in 1:ndsts(s.graph)
+        s.var_to_diff[v] === nothing || continue
+        invview(s.var_to_diff)[v] === nothing || continue
+        priority(v) >= threshold || continue
+        candidates = sort(collect(𝑑neighbors(s.graph, v));
+            by = e -> (length(𝑠neighbors(s.graph, e)), e))
+        for e in candidates
+            s.eq_to_diff[e] === nothing || continue
+            vars = collect(𝑠neighbors(s.graph, e))
+            others = filter(!=(v), vars)
+            isempty(others) && continue
+            all(w -> s.var_to_diff[w] !== nothing, others) || continue
+            # Do not prolong dynamics: the other entries must be base states.
+            all(w -> invview(s.var_to_diff)[w] === nothing, others) || continue
+            coeffs = preferred_coordinate_coefficients(state, e, vars, jac)
+            coeffs === nothing && continue
+            all(!iszero, coeffs) || continue
+            var_derivative!(state, v)
+            eq_derivative!(state, e; kwargs...)
+            break
+        end
+    end
+    return nothing
 end
 
 struct DummyDerivativeSummary

@@ -480,3 +480,18 @@ end
 function StateSelection.is_unused_var(state::TearingState, var::Integer)
     return !state.always_present[var] && isempty(𝑑neighbors(state.structure.graph, var))
 end
+
+# Constant coefficients certify an affine coordinate globally, rather than only
+# checking a Jacobian at initialization. In particular, x^2 and ifelse fall back.
+function StateSelection.preferred_coordinate_coefficients(ts::TearingState, eq, vars, jac)
+    residual = equation_residual(equations(ts)[eq])
+    coeffs = Number[]
+    for v in vars
+        a, _, linear = MTKBase.get_linear_expander_for!(ts.sys, ts.fullvars[v], true)(residual)
+        linear && SU.isconst(a) || return nothing
+        value = unwrap_const(a)
+        value isa Real && isfinite(value) || return nothing
+        push!(coeffs, value)
+    end
+    return coeffs
+end

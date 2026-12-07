@@ -135,3 +135,35 @@ end
         @test preference_trajectory(s, r, 8, initial) ≈ reference atol=1e-9
     end
 end
+
+@testset "Balanced affine promotion" begin
+    # Copy; mass-spring relative displacement (offset changes only reconstruction);
+    # and one row of a 3-4-5 orthogonal rotation of two oscillator positions.
+    fixtures = [
+        ([Dict(2=>1,1=>1), Dict(3=>1,1=>-1)], 3, [(1,2)], 3, [1.,-1.,1.]),
+        ([Dict(2=>1,3=>-1), Dict(4=>1,1=>2), Dict(5=>1,1=>-1)],
+            5, [(1,2),(3,4)], 5, [1.,0.,0.,-2.,1.]),
+        ([Dict(2=>1,3=>-1), Dict(4=>1,1=>1),
+          Dict(6=>1,7=>-1), Dict(8=>1,5=>1), Dict(9=>5,1=>-3,5=>-4)],
+            9, [(1,2),(3,4),(5,6),(7,8)], 9, [1.,0.,0.,-1.,2.,0.,0.,-2.,2.2])
+    ]
+    for (rows,n,ds,p,init) in fixtures
+        base = preference_state(deepcopy(rows), n, ds)
+        br, _ = SSel.dummy_derivative_graph!(base)
+        reference = preference_trajectory(base, br, n, init)
+        s = preference_state(deepcopy(rows), n, ds)
+        jac(eqs,vs) = [get(s.rows[e],v,0) for e in eqs,v in vs]
+        r, _ = SSel.dummy_derivative_graph!(s,jac; state_priority=v->v==p ? 10 : 0,
+            preferred_states_threshold=10, balanced_preferred_states=true)
+        @test length(s.rows) == length(rows)+1
+        @test length(s.fullvars) == n+1
+        @test r.var_eq_matching[p] isa SelectedState
+        @test count(x->x isa SelectedState,r.var_eq_matching) == count(x->x isa SelectedState,br.var_eq_matching)
+        @test preference_trajectory(s,r,n,init) ≈ reference atol=1e-10
+        # No certificate: conservative fallback, without mutating the structure.
+        fallback = preference_state(deepcopy(rows), n, ds)
+        SSel.dummy_derivative_graph!(fallback; state_priority=v->v==p ? 10 : 0,
+            preferred_states_threshold=10, balanced_preferred_states=true)
+        @test fallback.rows == rows
+    end
+end
