@@ -189,6 +189,7 @@ Keyword arguments:
   It never adds derivatives to make a preferred variable eligible: priorities are best
   effort, and algebraic coordinates without derivatives cannot become states this way.
   Any threshold enables block selection, even if no priority reaches it.
+  After type validation, the value is currently only checked against `nothing`.
   Symbolic solvability is independent: downstream `allow_symbolic = true` may be needed
   to solve equations with variable-dependent coefficients, irrespective of priorities.
 """

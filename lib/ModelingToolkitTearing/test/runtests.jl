@@ -440,6 +440,50 @@ end
     end
 end
 
+@testset "Preferences do not promote invalid coordinate charts" begin
+    @variables x(t) v(t) y(t) [state_priority = 10]
+    states(csys) = Set(u for (u, eq) in zip(unknowns(csys), equations(csys))
+                       if ModelingToolkit.isdiffeq(eq))
+    @testset "Flat branch of a piecewise coordinate" begin
+        @named sys = System([D(x) ~ 1, y ~ ifelse(x > 0.5, x, 0.5)], t)
+        default = mtkcompile(sys; allow_symbolic = true)
+        preferred = mtkcompile(sys; preferred_states_threshold = 10, allow_symbolic = true)
+        @test issetequal(states(default), [x])
+        @test isequal(states(preferred), states(default))
+        @test isequal(equations(preferred), equations(default))
+        for compiled in (default, preferred)
+            sol = solve(ODEProblem(compiled, [x => 0.0, y => 0.5], (0.0, 1.0)),
+                Rodas5P(); abstol = 1e-10, reltol = 1e-10, saveat = 0.01,
+                initializealg = SciMLBase.CheckInit())
+            @test SciMLBase.successful_retcode(sol)
+            @test sol[x] ≈ sol.t atol = 1e-8
+            @test sol[y] ≈ max.(sol.t, 0.5) atol = 1e-8
+            @test sol[x][end] ≈ 1.0 atol = 1e-8
+            @test sol[y][end] ≈ 1.0 atol = 1e-8
+        end
+    end
+    @testset "Oscillator through a singular squared coordinate" begin
+        @named sys = System([D(x) ~ v, D(v) ~ -x, y ~ x^2], t)
+        default = mtkcompile(sys; allow_symbolic = true)
+        preferred = mtkcompile(sys; preferred_states_threshold = 10, allow_symbolic = true)
+        @test issetequal(states(default), [x, v])
+        @test isequal(states(preferred), states(default))
+        @test isequal(equations(preferred), equations(default))
+        for compiled in (default, preferred)
+            # Include the singular chart boundary itself and continue beyond it.
+            sol = solve(ODEProblem(compiled, [x => 1.0, v => 0.0, y => 1.0], (0.0, 2.0)),
+                Rodas5P(); abstol = 1e-10, reltol = 1e-10,
+                saveat = sort!(unique!([collect(0.0:0.01:2.0); pi/2])),
+                initializealg = SciMLBase.CheckInit())
+            @test SciMLBase.successful_retcode(sol)
+            @test sol.t[end] == 2.0
+            @test sol[x] ≈ cos.(sol.t) atol = 1e-8
+            @test sol[v] ≈ -sin.(sol.t) atol = 1e-8
+            @test sol[y] ≈ cos.(sol.t).^2 atol = 1e-8
+        end
+    end
+end
+
 @testset "An unreached preferred_states_threshold preserves the cartesian pendulum" begin
     @variables x(t) y(t) z(t) w(t) T(t)
     @parameters g = 9.81 L = 1.0

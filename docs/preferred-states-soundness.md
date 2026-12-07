@@ -1,29 +1,49 @@
 # Preferred-state selection and differentiation
 
-The original `differentiate_preferred!` **can over-differentiate** relative to ordinary
-Pantelides. For example, `x' = -x, y = x` is index 1, with one differential state.
-Preferring `y` creates an otherwise absent `y'` and marks it present. Pantelides can
-no longer match the second equation to `y`, and must differentiate `y = x` although
-no index reduction was required. Even `y = 0` alongside an unrelated ODE can trigger
-this extra differentiation. Algebraic variables are not necessarily independent
-coordinates on the constraint manifold.
+The restricted design lets priorities steer dummy-derivative selection among
+candidates exposed by ordinary Pantelides. It never creates extra derivatives to
+make a preferred algebraic coordinate eligible. Pantelides receives the same
+incidence graph, variable whitelist, filters and stopping criterion as the default
+path, so the equation/variable prolongation and structural index reduction budget
+are identical by construction. The threshold's type and semantics are unchanged;
+after type validation its value is currently only checked against `nothing`.
+Whether it should become a Boolean or acquire a meaningful numerical value remains
+a design decision.
 
-This does not prove every such prolongation is invalid. Retaining the original
-constraints and choosing one independent dummy per added equation can preserve the
-solution manifold and state count. But successful structural matching alone does
-not prove analytic rank, independent states, consistent initialization, or minimal
-index reduction. In particular, an arbitrary preference is not a certificate that
-a coordinate change is invertible. The previous implementation had no such bound
-or certificate, so we do not claim it always produces a valid system.
+Extra differentiation alone is not evidence of an incorrect system. At
+`e524604`, preferring `y` in `x' = -x, y = x`, starting from `x(0) = y(0) = 1`,
+differentiates an extra equation but still produces the correct solution:
+`x(1) = y(1) = exp(-1)` to `4e-14` in the reviewer's experiment. Retained constraints and independent dummy choices can
+preserve the solution manifold and state count.
 
-The revised option therefore **never creates preferred derivatives**. Ordinary
-Pantelides runs first, with the same incidence graph, variable whitelist, filters,
-and stopping criterion as the default path. Only dummy selection changes. Thus the
-equation/variable prolongation and structural index reduction budget are identical
-by construction. An unavailable algebraic coordinate stays unavailable regardless
-of priority. This intentionally gives up the earlier promise of promoting every
-preferred coordinate. The integer threshold is retained as the opt-in switch for
-block selection; its magnitude no longer causes derivative creation.
+The reasons for restricting the design are coordinate charts that cease to be
+invertible, including nonsmooth or locally constant coordinates. The reviewer
+found these failures at `e524604`:
+
+- With `D(x) = 1` and preferred `y ~ ifelse(x > 0.5, x, 0.5)`, starting from
+  `x(0) = 0`, the old code selects `y` and returns `x(1) = 0.0`, `y(1) = 0.5`
+  with retcode `Success`. The correct answers are both `1.0`. The flat branch
+  loses information about the evolution of `x`; successful structural matching
+  and a successful solver return code do not detect that loss.
+- With `D(x) = v`, `D(v) = -x`, preferred `y ~ x^2`, and `x(0) = 1`, `v(0) = 0`,
+  the old code selects `y` and aborts as `Unstable` at `t = pi/2`, where
+  `dy/dx = 2x = 0`. A squared coordinate cannot distinguish the two signs of `x`
+  or provide an invertible chart through that point.
+
+Both are regression tests for the restricted design: the preferred path retains
+exactly the default states and equations. Numerical solutions check the full
+trajectories against the analytic answers, including crossing the piecewise branch
+and continuing through and beyond `pi/2` for the oscillator. These tests do not
+rely solely on the solver's return code.
+
+Relative positions and angles can still be selected when their derivatives are
+exposed by the joint equations and ordinary Pantelides. Relative velocities are
+eligible only if the joint declares their acceleration (`a ~ D(w)`, the MSL
+convention). Dyad's Revolute declares `der(phi) = w` but not `der(w)`: this exposes
+`phi` as a candidate, but does not by itself expose `w` as a state candidate.
+A priority cannot supply that missing acceleration declaration. Selection remains
+best effort among eligible candidates, subject to the dummy-derivative rank and
+matching requirements.
 
 At each derivative level, block selection chooses independent columns by exact
 integer rank when available, otherwise by augmenting paths, and descends through
