@@ -528,6 +528,18 @@ function generate_system_equations!(state::TearingState, neweqs::Vector{Equation
                 else
                     var = substitute(fullvars[iv], total_sub)
                     eq = var ~ rhs
+                    # `var` becomes observed, but `contract_variables` finds dependencies
+                    # only through matched equations, not the block solve. So add the
+                    # solution's variables to every other equation incident on `iv`,
+                    # including the block's own (e.g. `b ~ -2a`).
+                    for e in copy(𝑑neighbors(graph, iv))
+                        e == ieq && continue
+                        for v in new_incidence
+                            add_edge!(graph, e, v)
+                        end
+                        # Unlike `D(x)` above, `var` is not added to `total_sub`, so the
+                        # equations that use it still refer to it: keep the edge to `iv`.
+                    end
                     push!(eq_generator.solved_eqs, eq)
                     push!(eq_generator.solved_vars, iv)
                     block_vars[j] = var
