@@ -5,6 +5,20 @@ using Test
 
 include("bareiss.jl")
 include("carpanzano_tearing.jl")
+include("preferred_states.jl")
+
+# No structure is needed: invalid arguments must fail before accessing or mutating it.
+struct ThresholdValidationState <: SSel.TransformationState{Int} end
+
+@testset "preferred_states_threshold validation" begin
+    for threshold in (true, false, :a, "10", 1 + 2im, 10.0, 10 // 1), priority in (nothing, _ -> 0)
+        for args in ((), (nothing,))
+            @test_throws ArgumentError("preferred_states_threshold must be a non-Bool integer or nothing") SSel.dummy_derivative_graph!(
+                ThresholdValidationState(), args...;
+                state_priority = priority, preferred_states_threshold = threshold)
+        end
+    end
+end
 
 @testset "`get_new_mm`" begin
     mm = SSel.CLIL.SparseMatrixCLIL(
@@ -71,4 +85,11 @@ include("carpanzano_tearing.jl")
     mm2 = SSel.get_new_mm(aliases, old_to_new_eq, old_to_new_var, mm)
     @test mm2.row_cols == [[2]]
     @test mm2.row_vals == [[1]]
+end
+
+@testset "Preferred cutoff must exceed default" begin
+    for cutoff in (0, -50, -100)
+        @test_throws ArgumentError("preferred_states_threshold must be positive") SSel.dummy_derivative_graph!(
+            ThresholdValidationState(); preferred_states_threshold = cutoff)
+    end
 end

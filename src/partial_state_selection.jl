@@ -174,15 +174,51 @@ function partial_state_selection_graph!(structure::SystemStructure, var_eq_match
     var_eq_matching
 end
 
+"""
+    dummy_derivative_graph!(state::TransformationState, jac = nothing; state_priority = nothing, log = Val(false), preferred_states_threshold = nothing, kwargs...)
+
+Run [`pantelides!`](@ref) on `state` and then select dummy derivatives with
+[`dummy_derivative_graph!(::SystemStructure, var_eq_matching, ...)`](@ref).
+Other keyword arguments are forwarded to [`find_solvables!`](@ref) and [`pantelides!`](@ref).
+
+Keyword arguments:
+- `state_priority`: a function taking the index of a variable and returning its priority.
+  Higher priority variables are more likely to be chosen as states.
+- `preferred_states_threshold`: opt-in integer threshold, defaults to `nothing`.
+  Enables block-level dummy selection among candidates exposed by ordinary Pantelides.
+  It never adds derivatives to make a preferred variable eligible: priorities are best
+  effort, and algebraic coordinates without derivatives cannot become states this way.
+  Block selection activates only when an eligible highest derivative reaches the
+  positive integer cutoff after extending priorities along its derivative chain.
+  Use 50 for Dyad levels: never = -100, avoid = -50, default = 0,
+  prefer = 50, always = 100. Negative priorities become dummy derivatives before
+  default priorities, subject to rank constraints. MTK rounds priorities to Int.
+  Symbolic solvability is independent: downstream `allow_symbolic = true` may be needed
+  to solve equations with variable-dependent coefficients, irrespective of priorities.
+"""
 function dummy_derivative_graph!(state::TransformationState, jac = nothing;
-        state_priority = nothing, log = Val(false), kwargs...)
+        state_priority = nothing, log = Val(false),
+        preferred_states_threshold = nothing, kwargs...)
+    if preferred_states_threshold !== nothing && (!(preferred_states_threshold isa Integer) || preferred_states_threshold isa Bool)
+        throw(ArgumentError("preferred_states_threshold must be a non-Bool integer or nothing"))
+    end
+    if preferred_states_threshold !== nothing && preferred_states_threshold <= 0
+        throw(ArgumentError("preferred_states_threshold must be positive"))
+    end
     state.structure.solvable_graph === nothing && find_solvables!(state; kwargs...)
     complete!(state.structure)
     var_eq_matching = complete(pantelides!(state; kwargs...))
     # NOTE: `get_mm` must be queried after `pantelides!`, which extends the
     # linear subsystem matrix with differentiated rows (`eq_derivative!`).
     dummy_derivative_graph!(
-        state.structure, var_eq_matching, jac, state_priority, log; mm = get_mm(state))
+        state.structure, var_eq_matching, jac, state_priority, log; mm = get_mm(state),
+        priority_blocks = preferred_states_threshold !== nothing,
+        priority_threshold = preferred_states_threshold)
+end
+
+function is_dummy_candidate(structure::SystemStructure, v)
+    structure.var_to_diff[v] === nothing &&
+        invview(structure.var_to_diff)[v] !== nothing && is_present(structure, v)
 end
 
 struct DummyDerivativeSummary
@@ -202,12 +238,20 @@ Perform the dummy derivatives algorithm.
   return `nothing`.
 - `state_priority` is a function taking the index of a variable and returning its
   priority. Higher priority variables are more likely to be chosen as states.
+- `priority_blocks = true` selects the dummy derivatives per block of differentiated
+  equations that share highest derivatives (instead of per strongly connected component of
+  `var_eq_matching`), so that `state_priority` decides across the whole block; see
+  [`priority_dummy_derivatives!`](@ref).
+- `priority_threshold = nothing` leaves block selection unconditional when
+  `priority_blocks = true`. A supplied cutoff additionally requires an eligible
+  highest derivative whose extended chain priority is at least the cutoff; otherwise
+  the SCC selection path is used. Ignored when `priority_blocks = false`.
 """
 function dummy_derivative_graph!(
         structure::SystemStructure, var_eq_matching, jac = nothing,
         state_priority = nothing, ::Val{log} = Val(false);
         tearing_alg::TearingAlgorithm = DummyDerivativeTearing(),
-        mm = nothing, kwargs...) where {log}
+        mm = nothing, priority_blocks::Bool = false, priority_threshold = nothing, kwargs...) where {log}
     (; eq_to_diff, var_to_diff, graph) = structure
     diff_to_eq = invview(eq_to_diff)
     diff_to_var = invview(var_to_diff)
@@ -229,6 +273,15 @@ function dummy_derivative_graph!(
             end
             min_p < 0 ? min_p : max_p
         end
+    end
+    if priority_blocks && (priority_threshold === nothing ||
+            (state_priority !== nothing &&
+             any(v -> is_dummy_candidate(structure, v) && extended_sp(v) >= priority_threshold, 1:ndsts(graph))))
+        sp = state_priority === nothing ? (_ -> 0) : extended_sp
+        dummy_derivatives, var_dummy_scc, var_state_priority =
+            priority_dummy_derivatives!(structure, var_eq_matching, jac, sp, cranks)
+        return finish_dummy_derivatives(structure, dummy_derivatives, var_dummy_scc,
+            var_state_priority, tearing_alg, mm)
     end
 
     var_sccs = find_var_sccs(graph, var_eq_matching)
@@ -369,6 +422,13 @@ function dummy_derivative_graph!(
         end
     end
 
+    return finish_dummy_derivatives(structure, dummy_derivatives, var_dummy_scc,
+        var_state_priority, tearing_alg, mm)
+end
+
+function finish_dummy_derivatives(structure, dummy_derivatives, var_dummy_scc,
+        var_state_priority, tearing_alg, mm)
+    diff_to_eq = invview(structure.eq_to_diff)
     if (n_diff_eqs = count(!isnothing, diff_to_eq)) !=
        (n_dummys = length(dummy_derivatives))
         @warn "The number of dummy derivatives ($n_dummys) does not match the number of differentiated equations ($n_diff_eqs)."
@@ -381,6 +441,158 @@ function dummy_derivative_graph!(
     end
     extra = (; extra..., ddsummary = DummyDerivativeSummary(var_dummy_scc, var_state_priority))
     return tearing_result, extra
+end
+
+"""
+    priority_dummy_derivatives!(structure, var_eq_matching, jac, sp, cranks)
+
+Dummy derivative selection (Mattsson & Söderlind) in which `state_priority` decides across
+every differentiated equation that it can influence.
+
+The default pass considers one strongly connected component of the Pantelides matching at
+a time. Block selection lets priorities compare candidates across those components when
+their differentiated equations share highest derivatives. Only derivatives exposed by
+ordinary Pantelides are eligible; an algebraic alias such as `sB ~ s - c` alone does
+not make `sB` a candidate.
+
+Here a block is a connected component of the bipartite graph between the highest-order
+differentiated equations and the highest derivatives that occur in them. Within a block the
+candidates are sorted by ascending priority (ties below), and the dummies are a maximal set
+of low-priority candidates that can be matched to the block's equations (by Bareiss on an integer Jacobian when `jac`
+gives one, otherwise structurally by augmenting paths). One level down, the candidates are
+the integrals of the dummies just chosen (as in Mattsson & Söderlind, the variables of the
+selected columns, differentiated once less), and the equations are the integrals of the
+block's equations that are themselves differentiated.
+
+Returns `(dummy_derivatives, blocks, priorities)`.
+"""
+function priority_dummy_derivatives!(structure::SystemStructure, var_eq_matching, jac, sp,
+        cranks)
+    (; eq_to_diff, var_to_diff, graph) = structure
+    diff_to_eq = invview(eq_to_diff)
+    diff_to_var = invview(var_to_diff)
+    invgraph = invview(graph)
+    nvars = ndsts(graph)
+    neqs = nsrcs(graph)
+
+    # highest-order differentiated equations (those matched to a highest derivative)
+    topeqs = Int[]
+    for var in 1:nvars
+        eq = var_eq_matching[var]
+        eq isa Int || continue
+        diff_to_eq[eq] === nothing && continue
+        eq_to_diff[eq] === nothing || continue
+        push!(topeqs, eq)
+    end
+    sort!(topeqs) # Matching assigns each equation to at most one variable.
+
+    # union-find over equations, joined through shared candidate derivatives
+    components = IntDisjointSet(neqs)
+    owner = Dict{Int, Int}()
+    for eq in topeqs, v in 𝑠neighbors(graph, eq)
+        is_dummy_candidate(structure, v) || continue
+        o = get(owner, v, 0)
+        if o == 0
+            owner[v] = eq
+        else
+            union!(components, o, eq)
+        end
+    end
+    blocks = Dict{Int, Vector{Int}}()
+    for eq in topeqs
+        push!(get!(Vector{Int}, blocks, find_root!(components, eq)), eq)
+    end
+
+    dummy_derivatives = Int[]
+    var_dummy_scc = Vector{Int}[]
+    var_state_priority = Vector{Float64}[]
+    rank_matching = Matching(max(nvars, neqs))
+    eqcolor = falses(neqs)
+    eqs_set = BitSet()
+    vars = Int[]
+    p = Vector{Base.promote_op(sp, Int)}()
+    perm = Int[]
+    chosen = Int[]
+    chosen_set = BitSet()
+    col_order = Int[]
+    order(v) = (n = 0; while (v = diff_to_var[v]) !== nothing; n += 1; end; n)
+    for eqs in sort!(collect(values(blocks)); by = first)
+        empty!(vars)
+        for eq in eqs, v in 𝑠neighbors(graph, eq)
+            is_dummy_candidate(structure, v) && push!(vars, v)
+        end
+        sort!(unique!(vars))
+        isempty(eqs) && continue
+        empty!(p)
+        append!(p, (sp(v) for v in vars))
+        resize!(perm, length(vars))
+        # Sort indices directly instead of allocating orders, tuples and zip arrays.
+        sortperm!(perm, eachindex(vars); by = i ->
+            (p[i], -order(vars[i]), cranks === nothing ? vars[i] : cranks[vars[i]]))
+        permute!(vars, perm)
+        permute!(p, perm)
+        push!(var_dummy_scc, copy(vars))
+        push!(var_state_priority, copy(p))
+        while !isempty(eqs)
+            empty!(chosen)
+            J = jac === nothing ? nothing : block_jacobian(jac, graph, eqs, vars)
+            if J !== nothing && all(x -> isinteger(x) && typemin(Int8) <= x <= typemax(Int8), J)
+                empty!(col_order)
+                N = bareiss.nullspace(Int.(J); col_order)
+                rank = length(col_order) - size(N, 2)
+                append!(chosen, (vars[col_order[i]] for i in 1:rank))
+            else
+                empty!(eqs_set)
+                union!(eqs_set, eqs)
+                for var in vars
+                    eqcolor .= false
+                    construct_augmenting_path!(rank_matching, invgraph, var,
+                        Base.Fix2(in, eqs_set), eqcolor) || continue
+                    push!(chosen, var)
+                    length(chosen) == length(eqs) && break
+                end
+                fill!(rank_matching, unassigned)
+            end
+            length(chosen) == length(eqs) || @warn "The DAE system is singular!"
+            append!(dummy_derivatives, chosen)
+            # one level down: integrals of the chosen dummies and of the block's equations,
+            # where those are themselves differentiated (Mattsson & Söderlind)
+            empty!(chosen_set)
+            union!(chosen_set, chosen)
+            filter!(eq -> diff_to_eq[diff_to_eq[eq]] !== nothing, eqs)
+            map!(eq -> diff_to_eq[eq], eqs, eqs)
+            filter!(v -> v in chosen_set && diff_to_var[diff_to_var[v]] !== nothing, vars)
+            map!(v -> diff_to_var[v], vars, vars)
+        end
+    end
+    return dummy_derivatives, var_dummy_scc, var_state_priority
+end
+
+"""
+    block_jacobian(jac, graph, eqs, vars)
+
+`jac(eqs, vars)` for a whole priority block, built one equation at a time over the
+candidates incident on it in `graph` (the others are structural zeros). Returns `nothing` at
+the first row `jac` rejects, so a nonlinear block costs only the derivatives up to that row
+instead of |eqs| x |vars| symbolic derivatives.
+"""
+function block_jacobian(jac, graph, eqs, vars)
+    col = Dict{Int, Int}(v => j for (j, v) in enumerate(vars))
+    J = zeros(Int, length(eqs), length(vars))
+    cols = Int[]
+    row = Int[0]
+    for (i, eq) in enumerate(eqs)
+        empty!(cols)
+        append!(cols, (v for v in 𝑠neighbors(graph, eq) if haskey(col, v)))
+        isempty(cols) && continue
+        row[1] = eq
+        Jr = jac(row, cols)
+        Jr === nothing && return nothing
+        for (k, v) in enumerate(cols)
+            J[i, col[v]] = Jr[1, k]
+        end
+    end
+    return J
 end
 
 function is_present(structure, v)::Bool

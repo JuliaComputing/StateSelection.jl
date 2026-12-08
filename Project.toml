@@ -5,6 +5,7 @@ version = "1.11.1"
 
 [deps]
 BipartiteGraphs = "caf10ac8-0290-4205-88aa-f15908547e8d"
+DataStructures = "864edb3b-99cc-5e75-8d2d-829cb0a9cfe8"
 DocStringExtensions = "ffbed154-4ef7-542d-bbb7-c09d3a79fcae"
 FindFirstFunctions = "64ca27bc-2ba2-4a57-88aa-44e436879224"
 Graphs = "86223c79-3864-5bf0-83f7-82e725a168b6"
@@ -21,6 +22,7 @@ StateSelectionDeepDiffsExt = "DeepDiffs"
 
 [compat]
 BipartiteGraphs = "0.1.2"
+DataStructures = "0.19"
 DocStringExtensions = "0.9.3"
 FindFirstFunctions = "1.2.0, 2, 3"
 Graphs = "1.10.0"
