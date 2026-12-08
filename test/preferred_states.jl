@@ -97,11 +97,11 @@ end
         index == 1 && (initial[1] = 1)
         reference = preference_trajectory(baseline, result, n, initial)
         @test reference[index == 3 ? 6 : 4, end] ≈ exp(-1) atol=1e-9
-        for threshold in (0, 10, 11), numeric in (false, true)
+        for threshold in (1, 50, 51), numeric in (false, true)
             s = preference_state(deepcopy(rows), n, derivatives)
             jac(eqs, vars) = [get(s.rows[e], v, 0) for e in eqs, v in vars]
             r, _ = SSel.dummy_derivative_graph!(s, numeric ? jac : nothing;
-                state_priority = v -> v == preferred ? 10 : 0,
+                state_priority = v -> v == preferred ? 50 : 0,
                 preferred_states_threshold = threshold)
             @test count(x -> x isa SelectedState, r.var_eq_matching) == nstates
             @test isequal(collect(s.structure.eq_to_diff), collect(baseline.structure.eq_to_diff))
@@ -126,12 +126,58 @@ end
     initial = zeros(length(baseline.fullvars)); initial[1] = initial[5] = 1
     reference = preference_trajectory(baseline, result, 8, initial)
     @test reference[1,end] ≈ cos(1) atol=1e-9
-    for threshold in (10, 11)
+    for threshold in (50, 51)
         s = preference_state(deepcopy(rows), 8, derivatives)
-        r, _ = SSel.dummy_derivative_graph!(s; state_priority=v -> v == 5 ? 10 : 0,
+        r, _ = SSel.dummy_derivative_graph!(s; state_priority=v -> v == 5 ? 50 : 0,
             preferred_states_threshold=threshold)
         @test s.rows == baseline.rows
         @test count(x -> x isa SelectedState, r.var_eq_matching) == 2
         @test preference_trajectory(s, r, 8, initial) ≈ reference atol=1e-9
+    end
+end
+
+@testset "State-select levels change block choices" begin
+    # x' = -x, x + y = 0, y' = w; independent z' = -z activates blocks.
+    rows = [Dict(2=>1, 1=>1), Dict(1=>1, 3=>1),
+        Dict(4=>1, 5=>-1), Dict(7=>1, 6=>1)]
+    for numeric in (false, true)
+        for (px, py, expected) in ((0, 0, 3), (50, 0, 1), (100, 0, 1),
+                (0, -50, 1), (-50, -100, 1), (-100, 0, 3),
+                (-100, -50, 3), (50, 100, 3), (100, 50, 1))
+            s = preference_state(deepcopy(rows), 7, [(1,2), (3,4), (6,7)])
+            priority(v) = v == 6 ? 100 : v == 1 ? px : v == 3 ? py : 0
+            jac(eqs, vars) = [get(s.rows[e], v, 0) for e in eqs, v in vars]
+            r, extra = SSel.dummy_derivative_graph!(s, numeric ? jac : nothing;
+                state_priority = priority, preferred_states_threshold = 50)
+            @test findall(x -> x isa SelectedState, collect(r.var_eq_matching)) ==
+                [expected, 6]
+            # The other coordinate's highest derivative is the dummy column.
+            @test first(extra.ddsummary.var_sccs[1]) == (expected == 1 ? 4 : 2)
+        end
+    end
+end
+
+@testset "Only eligible extended priorities activate blocks" begin
+    rows = [Dict(2=>1, 1=>1), Dict(1=>1, 3=>1), Dict(4=>1, 5=>-1)]
+    run(priority, cutoff) = begin
+        s = preference_state(deepcopy(rows), 5, [(1,2), (3,4)])
+        SSel.dummy_derivative_graph!(s; state_priority = priority,
+            preferred_states_threshold = cutoff)
+    end
+    priority(v) = v == 3 ? 50 : 0
+    baseline, default_extra = run(priority, nothing)
+    active, active_extra = run(priority, 50)
+    inactive, inactive_extra = run(priority, 51)
+    @test findall(x -> x isa SelectedState, collect(baseline.var_eq_matching)) == [1]
+    @test findall(x -> x isa SelectedState, collect(active.var_eq_matching)) == [3]
+    @test active_extra.ddsummary.var_sccs != default_extra.ddsummary.var_sccs
+    @test isequal(collect(inactive.var_eq_matching), collect(baseline.var_eq_matching))
+    @test inactive_extra.ddsummary.var_sccs == default_extra.ddsummary.var_sccs
+    for priority in (v -> v == 5 ? 50 : 0,
+            v -> v == 2 ? 100 : v == 1 ? -100 : 0)
+        a, ea = run(priority, nothing)
+        b, eb = run(priority, 50)
+        @test isequal(collect(a.var_eq_matching), collect(b.var_eq_matching))
+        @test ea.ddsummary.var_sccs == eb.ddsummary.var_sccs
     end
 end
