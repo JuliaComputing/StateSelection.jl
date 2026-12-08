@@ -481,24 +481,57 @@ function StateSelection.is_unused_var(state::TearingState, var::Integer)
     return !state.always_present[var] && isempty(𝑑neighbors(state.structure.graph, var))
 end
 
-# Constant coefficients certify an affine coordinate globally, rather than only
-# checking a Jacobian at initialization. In particular, x^2 and ifelse fall back.
+# Proofs are syntactic: differentiating a discontinuous function can erase its
+# jumps. Unknown operations are conservatively excluded from preferred charts.
+function smooth_coordinate_expression(ex, variables)
+    any(v -> isequal(ex,v), variables) && return true
+    SU.iscall(ex) || return true
+    SU.operation(ex) in (+, -, *, /, ^, sin, cos, tan, exp, log, sqrt,
+        sinh, cosh, tanh, asin, acos, atan) || return false
+    return all(a -> smooth_coordinate_expression(a,variables), SU.arguments(ex))
+end
+
+function coordinate_occurs(ex, coordinates)
+    any(v -> isequal(ex,v), coordinates) && return true
+    SU.iscall(ex) || return false
+    return any(a -> coordinate_occurs(a,coordinates), SU.arguments(ex))
+end
+
+# Expand one coordinate at a time and require every coefficient and final
+# remainder to be free of ALL coordinates. Separate linearity is insufficient.
+function joint_affine_coordinates(ts, plans, pivots)
+    coordinates = ts.fullvars[vcat(pivots,first.(plans))]
+    for (_,e) in plans
+        residual = equation_residual(equations(ts)[e])
+        smooth_coordinate_expression(residual,ts.fullvars) || return false
+        for v in coordinates
+            a, b, linear = MTKBase.get_linear_expander_for!(ts.sys,v,true)(residual)
+            linear || return false
+            coordinate_occurs(a,coordinates) && return false
+            residual = b
+        end
+        coordinate_occurs(residual,coordinates) && return false
+    end
+    return true
+end
+
 function StateSelection.preferred_coordinate_coefficients(ts::TearingState, eq, vars, jac)
     residual = equation_residual(equations(ts)[eq])
-    coeffs = Number[]
-    for v in vars
-        a, _, linear = MTKBase.get_linear_expander_for!(ts.sys, ts.fullvars[v], true)(residual)
+    smooth_coordinate_expression(residual,ts.fullvars) || return nothing
+    coefficients = Number[]
+    coordinates = ts.fullvars[vars]
+    for v in coordinates
+        a, b, linear = MTKBase.get_linear_expander_for!(ts.sys,v,true)(residual)
         linear && SU.isconst(a) || return nothing
         value = unwrap_const(a)
         value isa Real && isfinite(value) || return nothing
-        push!(coeffs, value)
+        push!(coefficients,value)
+        residual = b
     end
-    return coeffs
+    coordinate_occurs(residual,coordinates) && return nothing
+    return coefficients
 end
 
-# Compile-time proof only. A constant determinant proves local regularity; we
-# additionally require affine dependence on the pivot coordinates, which gives
-# a global inverse for each value of the retained spectator states.
 function coordinate_determinant(ts::TearingState, plans, pivots)
     residuals = [equation_residual(equations(ts)[e]) for (_,e) in plans]
     J = [Symbolics.derivative(r, ts.fullvars[v]) for r in residuals, v in pivots]
@@ -508,15 +541,7 @@ function coordinate_determinant(ts::TearingState, plans, pivots)
 end
 
 function constant_regular_coordinate(ts, plans, pivots)
-    coordinates = vcat(pivots,first.(plans))
-    # Require joint affine dependence on both sides of the coordinate definition.
-    # A constant source pivot alone would incorrectly certify y^2=x.
-    for (_,e) in plans, v in coordinates
-        a = Symbolics.derivative(equation_residual(equations(ts)[e]),ts.fullvars[v])
-        for w in coordinates
-            SU._iszero(Symbolics.simplify(Symbolics.derivative(a,ts.fullvars[w]))) || return false
-        end
-    end
+    joint_affine_coordinates(ts,plans,pivots) || return false
     for columns in (pivots,first.(plans))
         det = unwrap(coordinate_determinant(ts,plans,columns))
         SU.isconst(det) || return false
@@ -526,75 +551,143 @@ function constant_regular_coordinate(ts, plans, pivots)
     return true
 end
 
-function StateSelection.preferred_coordinate_certificates(ts::TearingState, plans, jac)
+function constant_affine_coordinate(ts, plans)
+    return all(plans) do (_,e)
+        vars = collect(𝑠neighbors(ts.structure.graph,e))
+        coefficients = StateSelection.preferred_coordinate_coefficients(ts,e,vars,nothing)
+        coefficients !== nothing && all(!iszero,coefficients)
+    end
+end
+
+function StateSelection.preferred_coordinate_certificates(ts::TearingState, plans, jac, priority, forced)
     Certificate = StateSelection.PreferredCoordinateCertificate
     certificates = Certificate[]
     covered = BitSet()
-    # Single affine rows, including spectator-dependent coefficients whose pivot
-    # derivative simplifies to a constant, are inexpensive to recognize.
-    for (v,e) in plans
-        vars = collect(𝑠neighbors(ts.structure.graph,e))
-        sources = filter(!=(v), vars)
-        coefficients = StateSelection.preferred_coordinate_coefficients(ts,e,vars,jac)
-        if coefficients !== nothing && all(!iszero,coefficients)
-            push!(certificates,Certificate([(v,e)],sources[1:1],sources[2:end],true))
-            push!(covered,v)
-            continue
-        end
-        for pivot in sources
-            constant_regular_coordinate(ts, [(v,e)], [pivot]) || continue
-            push!(certificates, Certificate([(v,e)], [pivot], setdiff(sources,[pivot]),true))
-            push!(covered,v)
+    sources((v,e)) = filter(!=(v),collect(𝑠neighbors(ts.structure.graph,e)))
+    coupled_forced = BitSet()
+    # Try coupled charts before scalar certificates. Constant affine pairs also
+    # avoid reserving one another's sources as unnecessary spectator states.
+    for i in eachindex(plans), j in (i+1):length(plans)
+        p,q = plans[i],plans[j]
+        isempty(intersect(sources(p),sources(q))) && continue
+        mandatory = forced(p[1]) && forced(q[1])
+        mandatory && union!(coupled_forced,(p[1],q[1]))
+        (p[1] in covered || q[1] in covered) && continue
+        all_sources = sort!(unique!(vcat(sources(p),sources(q)));
+            by = v -> (priority(v),v))
+        candidates = filter(v -> priority(v) < 100,all_sources)
+        for a in eachindex(candidates), b in (a+1):length(candidates)
+            pivots = [candidates[a],candidates[b]]
+            certified = constant_regular_coordinate(ts,[p,q],pivots)
+            if !certified
+                mandatory || continue
+                # With more than two sources, require an unambiguous affine
+                # source block. Guessing scalar pivots can check the wrong chart.
+                (length(all_sources) == 2 || joint_affine_coordinates(ts,[p,q],pivots)) || continue
+                SU._iszero(coordinate_determinant(ts,[p,q],pivots)) && continue
+                SU._iszero(coordinate_determinant(ts,[p,q],[p[1],q[1]])) && continue
+            end
+            spectators = constant_affine_coordinate(ts,[p,q]) ? Int[] : setdiff(all_sources,pivots)
+            any(v -> priority(v) <= -100,spectators) && continue
+            push!(certificates,Certificate([p,q],pivots,spectators,certified))
+            union!(covered,(p[1],q[1]))
             break
         end
     end
-    # Planar blocks are atomic. Searching pairs also recognizes a rotation written
-    # in expanded sin/cos form, without relying on function names or row order.
-    for i in eachindex(plans), j in (i+1):length(plans)
-        p,q = plans[i],plans[j]
-        (p[1] in covered || q[1] in covered) && continue
-        sources = sort!(unique!(vcat(collect(𝑠neighbors(ts.structure.graph,p[2])),
-            collect(𝑠neighbors(ts.structure.graph,q[2])))))
-        filter!(v -> v != p[1] && v != q[1], sources)
-        found = false
-        for a in eachindex(sources), b in (a+1):length(sources)
-            pivots = [sources[a],sources[b]]
-            constant_regular_coordinate(ts,[p,q],pivots) || continue
-            push!(certificates,Certificate([p,q],pivots,setdiff(sources,pivots),true))
-            union!(covered,(p[1],q[1]))
-            found = true
+    for p in plans
+        v,e = p
+        v in covered && continue
+        if forced(v) && v in coupled_forced
+            throw(ArgumentError("Cannot identify a joint source block for always coordinate $(ts.fullvars[v])"))
+        end
+        all_sources = sort(sources(p);by = w -> (priority(w),w))
+        for pivot in all_sources
+            priority(pivot) >= 100 && continue
+            certified = constant_regular_coordinate(ts,[p],[pivot])
+            certified || forced(v) || continue
+            spectators = constant_affine_coordinate(ts,[p]) ? Int[] : setdiff(all_sources,[pivot])
+            any(w -> priority(w) <= -100,spectators) && continue
+            push!(certificates,Certificate([p],[pivot],spectators,certified))
             break
         end
-        found || continue
     end
     return certificates
 end
 
-# A concrete scalar call is embedded in generated RHS code via assertions. It
-# returns true, or throws before MTK's default NaN assertion handling is reached.
-function state_chart_regular(det::Real, time::Real, name::String, tolerance::Real)::Bool
-    if !isfinite(det) || abs(det) <= tolerance
-        throw(ErrorException("state chart for $name singular at t=$time (determinant=$det)"))
-    end
-    return true
-end
 @register_symbolic state_chart_regular(det::Real, time::Real, name::String, tolerance::Real)::Bool
+StateSelection.supports_state_chart_checks(::TearingState) = true
 
 function StateSelection.prepare_preferred_coordinate!(ts::TearingState, certificate;
-        check_state_charts, state_chart_tolerance)
+        check_state_charts, state_chart_tolerance, allow_symbolic = false, kwargs...)
     certificate.certified && return nothing
     source_det = coordinate_determinant(ts,certificate.plans,certificate.pivots)
     preferred_det = coordinate_determinant(ts,certificate.plans,first.(certificate.plans))
-    det = Symbolics.simplify(source_det / preferred_det; expand=true)
     names = join((StateSelection.preferred_variable_name(ts,v) for (v,_) in certificate.plans),", ")
-    @warn "Always state chart for $names is not provably invertible; Jacobian determinant: $det"
+    @warn "Always state chart for $names is not provably invertible; Jacobian determinants: source=$source_det, preferred=$preferred_det"
+    if length(certificate.plans) > 1 && allow_symbolic
+        throw(ArgumentError("Uncertified coupled state charts require allow_symbolic=false to preserve block solving"))
+    end
     if check_state_charts
-        condition = state_chart_regular(det,MTKBase.get_iv(ts.sys),names,Float64(state_chart_tolerance))
         checks = copy(MTKBase.get_assertions(ts.sys))
-        checks[unwrap(condition)] = "state chart for $names is singular"
+        for det in (source_det,preferred_det)
+            condition = state_chart_regular(det,MTKBase.get_iv(ts.sys),names,Float64(state_chart_tolerance))
+            checks[unwrap(condition)] = "state chart for $names is singular"
+        end
         sys = ts.sys
         @set! sys.assertions = checks
         ts.sys = sys
+    end
+    return nothing
+end
+
+# Constant affine source equations must be solved jointly. Independent scalar
+# tearing would otherwise create observed cycles such as x=q5-z, z=x-q6.
+function StateSelection.finish_preferred_coordinate!(ts::TearingState, certificate; kwargs...)
+    certificate.certified && length(certificate.plans) == 2 || return nothing
+    constant_affine_coordinate(ts,certificate.plans) || return nothing
+    rows = last.(certificate.plans)
+    pivots = certificate.pivots
+    residuals = [equation_residual(equations(ts)[e]) for e in rows]
+    A = [Symbolics.derivative(r,ts.fullvars[v]) for r in residuals,v in pivots]
+    zeros = Dict(ts.fullvars[v] => Symbolics.COMMON_ZERO for v in pivots)
+    b = [substitute(r,zeros) for r in residuals]
+    det = Symbolics.simplify(A[1,1]*A[2,2]-A[1,2]*A[2,1])
+    rhs = [Symbolics.simplify((A[1,2]*b[2]-A[2,2]*b[1])/det),
+        Symbolics.simplify((A[2,1]*b[1]-A[1,1]*b[2])/det)]
+    candidates = sort!(unique!([v for e in rows for v in 𝑠neighbors(ts.structure.graph,e)]))
+    append!(candidates,Int[ts.structure.var_to_diff[v] for v in copy(candidates)
+        if ts.structure.var_to_diff[v] !== nothing])
+    sort!(unique!(candidates))
+    changed = vcat(rows,Int[ts.structure.eq_to_diff[e] for e in rows])
+    mm = ts.mm
+    if mm !== nothing
+        indices = findall(e -> e in changed,mm.nzrows)
+        deleteat!(mm.nzrows,indices)
+        deleteat!(mm.row_cols,indices)
+        deleteat!(mm.row_vals,indices)
+    end
+    for i in eachindex(rows)
+        eq = ts.fullvars[pivots[i]] ~ rhs[i]
+        deq = Symbolics.COMMON_ZERO ~ substitute(Symbolics.derivative(
+            equation_residual(eq),MTKBase.get_iv(ts.sys);throw_no_derivative=true),ts.param_derivative_map)
+        for (row,replacement) in ((rows[i],eq),(ts.structure.eq_to_diff[rows[i]],deq))
+            equations(ts)[row] = replacement
+            graph = ts.structure.graph
+            for v in collect(𝑠neighbors(graph,row))
+                rem_edge!(graph,row,v)
+            end
+            sg = ts.structure.solvable_graph
+            if sg !== nothing
+                for v in collect(𝑠neighbors(sg,row))
+                    rem_edge!(sg,row,v)
+                end
+            end
+            for v in candidates
+                add_edge!(graph,row,v)
+            end
+            StateSelection.find_eq_solvables!(ts,row;may_be_zero=true,allow_symbolic=false,
+                symbolically_rm_singular=false)
+        end
     end
     return nothing
 end

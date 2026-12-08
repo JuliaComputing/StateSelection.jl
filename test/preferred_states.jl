@@ -268,3 +268,27 @@ end
     @test length(s.rows) == length(rows)+1
     @test s.structure.var_to_diff[5] === nothing
 end
+
+@testset "Structural backends default to unchecked mandatory promotion" begin
+    rows = [Dict(2=>1,1=>1),Dict(3=>1,1=>-1)]
+    s = preference_state(deepcopy(rows),3,[(1,2)])
+    result = @test_logs (:warn,r"Always state chart for 3.*structural backend") SSel.dummy_derivative_graph!(s;
+        state_priority=v->v==3 ? 100 : 0,preferred_states_threshold=50,balanced_preferred_states=true)
+    @test result[1].var_eq_matching[3] isa SelectedState
+    s = preference_state(deepcopy(rows),3,[(1,2)])
+    @test_throws ArgumentError("This backend cannot generate state chart checks") SSel.dummy_derivative_graph!(s;
+        state_priority=v->v==3 ? 100 : 0,preferred_states_threshold=50,balanced_preferred_states=true,check_state_charts=true)
+end
+
+@testset "Higher derivative sources explain non-promotion" begin
+    rows = [Dict(3=>1,1=>1),Dict(5=>1,4=>1),Dict(6=>1,1=>-1,4=>-1)]
+    s = preference_state(deepcopy(rows),6,[(1,2),(2,3),(4,5)])
+    jac(es,vs) = [get(s.rows[e],v,0) for e in es,v in vs]
+    @test_logs (:info,r"Preferred variable 6 was not promoted: not differentiable") SSel.dummy_derivative_graph!(s,jac;
+        state_priority=v->v==6 ? 50 : 0,preferred_states_threshold=50,balanced_preferred_states=true)
+    @test s.structure.var_to_diff[6] === nothing
+    @test s.rows == rows
+    s = preference_state(deepcopy(rows),6,[(1,2),(2,3),(4,5)])
+    @test_throws r"Always variable 6 is not differentiable" SSel.dummy_derivative_graph!(s,jac;
+        state_priority=v->v==6 ? 100 : 0,preferred_states_threshold=50,balanced_preferred_states=true)
+end

@@ -33,6 +33,7 @@ const TimeDomain = SciMLBase.AbstractClock
 
 include("tearingstate.jl")
 include("utils.jl")
+include("state_chart_checks.jl")
 include("stateselection_interface.jl")
 include("trivial_tearing_interface.jl")
 
