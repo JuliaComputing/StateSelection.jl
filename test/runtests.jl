@@ -93,3 +93,11 @@ end
             ThresholdValidationState(); preferred_states_threshold = cutoff)
     end
 end
+
+@testset "Balanced promotion option validation" begin
+    state = ThresholdValidationState()
+    @test_throws ArgumentError("balanced_preferred_states requires preferred_states_threshold and state_priority") SSel.dummy_derivative_graph!(state;balanced_preferred_states=true)
+    @test_throws ArgumentError("balanced_preferred_states requires preferred_states_threshold and state_priority") SSel.dummy_derivative_graph!(state;balanced_preferred_states=true,preferred_states_threshold=50)
+    @test_throws ArgumentError("balanced preferred cutoff must not exceed the always level (100)") SSel.dummy_derivative_graph!(state;balanced_preferred_states=true,preferred_states_threshold=101,state_priority=_->100)
+    @test_throws ArgumentError("always_states_threshold was removed; use state priority >= 100") SSel.dummy_derivative_graph!(state;always_states_threshold=100)
+end

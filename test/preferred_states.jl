@@ -181,3 +181,114 @@ end
         @test ea.ddsummary.var_sccs == eb.ddsummary.var_sccs
     end
 end
+
+@testset "Balanced affine promotion" begin
+    # Copy; mass-spring relative displacement (offset changes only reconstruction);
+    # and one row of a 3-4-5 orthogonal rotation of two oscillator positions.
+    fixtures = [
+        ([Dict(2=>1,1=>1), Dict(3=>1,1=>-1)], 3, [(1,2)], 3, [1.,-1.,1.]),
+        ([Dict(2=>1,3=>-1), Dict(4=>1,1=>2), Dict(5=>1,1=>-1)],
+            5, [(1,2),(3,4)], 5, [1.,0.,0.,-2.,1.]),
+        ([Dict(2=>1,3=>-1), Dict(4=>1,1=>1),
+          Dict(6=>1,7=>-1), Dict(8=>1,5=>1), Dict(9=>5,1=>-3,5=>-4)],
+            9, [(1,2),(3,4),(5,6),(7,8)], 9, [1.,0.,0.,-1.,2.,0.,0.,-2.,2.2])
+    ]
+    for (rows,n,ds,p,init) in fixtures
+        base = preference_state(deepcopy(rows), n, ds)
+        br, _ = SSel.dummy_derivative_graph!(base)
+        reference = preference_trajectory(base, br, n, init)
+        s = preference_state(deepcopy(rows), n, ds)
+        jac(eqs,vs) = [get(s.rows[e],v,0) for e in eqs,v in vs]
+        r, _ = SSel.dummy_derivative_graph!(s,jac; state_priority=v->v==p ? 10 : 0,
+            preferred_states_threshold=10, balanced_preferred_states=true)
+        @test length(s.rows) == length(rows)+1
+        @test length(s.fullvars) == n+1
+        @test r.var_eq_matching[p] isa SelectedState
+        @test count(x->x isa SelectedState,r.var_eq_matching) == count(x->x isa SelectedState,br.var_eq_matching)
+        @test preference_trajectory(s,r,n,init) ≈ reference atol=1e-10
+        # No certificate: conservative fallback, without mutating the structure.
+        fallback = preference_state(deepcopy(rows), n, ds)
+        SSel.dummy_derivative_graph!(fallback; state_priority=v->v==p ? 10 : 0,
+            preferred_states_threshold=10, balanced_preferred_states=true)
+        @test fallback.rows == rows
+    end
+end
+
+@testset "Surplus is removed before prolongation" begin
+    # An unrelated velocity state must not provide capacity to select two copies
+    # of the same position. Higher priority wins even if its index is larger.
+    rows = [Dict(2=>1,3=>-1), Dict(4=>1,1=>1),
+        Dict(5=>1,1=>-1), Dict(6=>1,1=>-1)]
+    s = preference_state(deepcopy(rows),6,[(1,2),(3,4)])
+    jac(es,vs) = [get(s.rows[e],v,0) for e in es,v in vs]
+    @test_logs (:info, r"Preferred variable 5 was not promoted: surplus") begin
+        SSel.dummy_derivative_graph!(s,jac; state_priority=v->v==6 ? 20 : v==5 ? 10 : 0,
+            preferred_states_threshold=10,balanced_preferred_states=true)
+    end
+    @test s.structure.var_to_diff[5] === nothing
+    @test s.structure.var_to_diff[6] !== nothing
+    @test length(s.rows) == length(rows)+1
+end
+
+@testset "Unpromoted preferences explain fallback" begin
+    rows = [Dict(2=>1,1=>1),Dict(3=>1,4=>-1),Dict(4=>1)]
+    s = preference_state(deepcopy(rows),4,[(1,2)])
+    @test_logs (:info,r"Preferred variable 3 was not promoted: not differentiable") SSel.dummy_derivative_graph!(s;
+        state_priority=v->v==3 ? 10 : 0,preferred_states_threshold=10,balanced_preferred_states=true)
+    @test s.rows == rows
+    s = preference_state([Dict(2=>1,1=>1),Dict(3=>1,1=>-1)],3,[(1,2)])
+    @test_logs (:info,r"Preferred variable 3 was not promoted: not provably invertible") SSel.dummy_derivative_graph!(s;
+        state_priority=v->v==3 ? 10 : 0,preferred_states_threshold=10,balanced_preferred_states=true)
+    @test length(s.rows) == 2
+end
+
+@testset "Surplus includes hidden higher-index constraints" begin
+    # x'=v, v'=lambda, x=0 leaves no freedom in v. The independent z mode
+    # must not let the coordinate q=v survive the promotion guard.
+    rows = [Dict(2=>1,3=>-1),Dict(4=>1,5=>-1),Dict(1=>1),
+        Dict(7=>1,6=>1),Dict(8=>1,3=>-1)]
+    s = preference_state(deepcopy(rows),8,[(1,2),(3,4),(6,7)])
+    base = deepcopy(s)
+    SSel.pantelides!(base)
+    jac(es,vs) = [get(s.rows[e],v,0) for e in es,v in vs]
+    @test_logs (:info,r"Preferred variable 8 was not promoted: surplus") SSel.dummy_derivative_graph!(s,jac;
+        state_priority=v->v==8 ? 10 : 0,preferred_states_threshold=10,balanced_preferred_states=true)
+    @test s.structure.var_to_diff[8] === nothing
+    @test s.rows == base.rows
+end
+
+@testset "Certificate spectators consume structural freedom" begin
+    rows = [Dict(2=>1,1=>1),Dict(4=>1,3=>1),
+        Dict(5=>1,1=>-1,3=>-1),Dict(6=>1,1=>-1,3=>-1)]
+    s = preference_state(deepcopy(rows),6,[(1,2),(3,4)])
+    jac(es,vs) = [get(s.rows[e],v,0) for e in es,v in vs]
+    @test_logs (:info,r"Preferred variable 5 was not promoted: surplus") SSel.dummy_derivative_graph!(s,jac;
+        state_priority=v->v==6 ? 20 : v==5 ? 10 : 0,
+        preferred_states_threshold=10,balanced_preferred_states=true)
+    @test length(s.rows) == length(rows)+1
+    @test s.structure.var_to_diff[5] === nothing
+end
+
+@testset "Structural backends default to unchecked mandatory promotion" begin
+    rows = [Dict(2=>1,1=>1),Dict(3=>1,1=>-1)]
+    s = preference_state(deepcopy(rows),3,[(1,2)])
+    result = @test_logs (:warn,r"Always state chart for 3.*structural backend") SSel.dummy_derivative_graph!(s;
+        state_priority=v->v==3 ? 100 : 0,preferred_states_threshold=50,balanced_preferred_states=true)
+    @test result[1].var_eq_matching[3] isa SelectedState
+    s = preference_state(deepcopy(rows),3,[(1,2)])
+    @test_throws ArgumentError("This backend cannot generate state chart checks") SSel.dummy_derivative_graph!(s;
+        state_priority=v->v==3 ? 100 : 0,preferred_states_threshold=50,balanced_preferred_states=true,check_state_charts=true)
+end
+
+@testset "Higher derivative sources explain non-promotion" begin
+    rows = [Dict(3=>1,1=>1),Dict(5=>1,4=>1),Dict(6=>1,1=>-1,4=>-1)]
+    s = preference_state(deepcopy(rows),6,[(1,2),(2,3),(4,5)])
+    jac(es,vs) = [get(s.rows[e],v,0) for e in es,v in vs]
+    @test_logs (:info,r"Preferred variable 6 was not promoted: not differentiable") SSel.dummy_derivative_graph!(s,jac;
+        state_priority=v->v==6 ? 50 : 0,preferred_states_threshold=50,balanced_preferred_states=true)
+    @test s.structure.var_to_diff[6] === nothing
+    @test s.rows == rows
+    s = preference_state(deepcopy(rows),6,[(1,2),(2,3),(4,5)])
+    @test_throws r"Always variable 6 is not differentiable" SSel.dummy_derivative_graph!(s,jac;
+        state_priority=v->v==6 ? 100 : 0,preferred_states_threshold=50,balanced_preferred_states=true)
+end
