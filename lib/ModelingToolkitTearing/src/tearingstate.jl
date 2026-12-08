@@ -308,6 +308,7 @@ function TearingState(sys::System, source_info::Union{Nothing, MTKBase.EquationS
                     if any(!SU.isconst, Iterators.drop(arguments(v), 1)) && SU.shape(arr) isa SU.ShapeVecT
                         for idx in SU.stable_eachindex(arr)
                             push!(auxiliary_vars, arr[idx])
+                            arr[idx] in dvs && push!(incidence, arr[idx])
                         end
                         for arg in Iterators.drop(arguments(v), 1)
                             SU.search_variables!(
