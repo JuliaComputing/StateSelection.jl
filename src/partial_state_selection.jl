@@ -207,8 +207,11 @@ function dummy_derivative_graph!(state::TransformationState, jac = nothing;
         preferred_states_threshold = nothing, balanced_preferred_states::Bool = false,
         always_states_threshold = nothing, check_state_charts::Bool = true,
         state_chart_tolerance::Real = sqrt(eps(Float64)), kwargs...)
-    if preferred_states_threshold !== nothing && !(preferred_states_threshold isa Integer)
-        throw(ArgumentError("preferred_states_threshold must be an integer or nothing"))
+    if preferred_states_threshold !== nothing && (!(preferred_states_threshold isa Integer) || preferred_states_threshold isa Bool)
+        throw(ArgumentError("preferred_states_threshold must be a non-Bool integer or nothing"))
+    end
+    if preferred_states_threshold !== nothing && preferred_states_threshold <= 0
+        throw(ArgumentError("preferred_states_threshold must be positive"))
     end
     always_states_threshold === nothing || always_states_threshold isa Integer ||
         throw(ArgumentError("always_states_threshold must be an integer or nothing"))
@@ -243,7 +246,8 @@ function dummy_derivative_graph!(state::TransformationState, jac = nothing;
     # linear subsystem matrix with differentiated rows (`eq_derivative!`).
     result = dummy_derivative_graph!(
         state.structure, var_eq_matching, jac, state_priority, log; mm = get_mm(state),
-        priority_blocks = preferred_states_threshold !== nothing)
+        priority_blocks = preferred_states_threshold !== nothing,
+        priority_threshold = preferred_states_threshold)
     for v in always_vars
         result[1].var_eq_matching[v] isa SelectedState ||
             throw(ArgumentError("Always variable $(preferred_variable_name(state,v)) could not be selected as a state"))
@@ -415,6 +419,11 @@ function balanced_preferred!(state, jac, priority, threshold;
     return protected, always_vars
 end
 
+function is_dummy_candidate(structure::SystemStructure, v)
+    structure.var_to_diff[v] === nothing &&
+        invview(structure.var_to_diff)[v] !== nothing && is_present(structure, v)
+end
+
 struct DummyDerivativeSummary
     var_sccs::Vector{Vector{Int}}
     state_priority::Vector{Vector{Float64}}
@@ -436,12 +445,16 @@ Perform the dummy derivatives algorithm.
   equations that share highest derivatives (instead of per strongly connected component of
   `var_eq_matching`), so that `state_priority` decides across the whole block; see
   [`priority_dummy_derivatives!`](@ref).
+- `priority_threshold = nothing` leaves block selection unconditional when
+  `priority_blocks = true`. A supplied cutoff additionally requires an eligible
+  highest derivative whose extended chain priority is at least the cutoff; otherwise
+  the SCC selection path is used. Ignored when `priority_blocks = false`.
 """
 function dummy_derivative_graph!(
         structure::SystemStructure, var_eq_matching, jac = nothing,
         state_priority = nothing, ::Val{log} = Val(false);
         tearing_alg::TearingAlgorithm = DummyDerivativeTearing(),
-        mm = nothing, priority_blocks::Bool = false, kwargs...) where {log}
+        mm = nothing, priority_blocks::Bool = false, priority_threshold = nothing, kwargs...) where {log}
     (; eq_to_diff, var_to_diff, graph) = structure
     diff_to_eq = invview(eq_to_diff)
     diff_to_var = invview(var_to_diff)
@@ -464,7 +477,9 @@ function dummy_derivative_graph!(
             min_p < 0 ? min_p : max_p
         end
     end
-    if priority_blocks
+    if priority_blocks && (priority_threshold === nothing ||
+            (state_priority !== nothing &&
+             any(v -> is_dummy_candidate(structure, v) && extended_sp(v) >= priority_threshold, 1:ndsts(graph))))
         sp = state_priority === nothing ? (_ -> 0) : extended_sp
         dummy_derivatives, var_dummy_scc, var_state_priority =
             priority_dummy_derivatives!(structure, var_eq_matching, jac, sp, cranks)
@@ -637,12 +652,11 @@ end
 Dummy derivative selection (Mattsson & Söderlind) in which `state_priority` decides across
 every differentiated equation that it can influence.
 
-The default pass takes one strongly connected component of the Pantelides matching at a
-time, with the variables of that component as the only candidates. When the model is
-triangular, as a joint `D(s) ~ v` next to a constraint `sB ~ s - c` is, every component
-holds one differentiated equation and one derivative, so the first equation processed
-decides alone: `D(D(s))` becomes a dummy for `D(s) ~ v` before the constraint, where it is
-the low-priority choice, is considered. Priorities can then never reach `sB`.
+The default pass considers one strongly connected component of the Pantelides matching at
+a time. Block selection lets priorities compare candidates across those components when
+their differentiated equations share highest derivatives. Only derivatives exposed by
+ordinary Pantelides are eligible; an algebraic alias such as `sB ~ s - c` alone does
+not make `sB` a candidate.
 
 Here a block is a connected component of the bipartite graph between the highest-order
 differentiated equations and the highest derivatives that occur in them. Within a block the
@@ -674,14 +688,12 @@ function priority_dummy_derivatives!(structure::SystemStructure, var_eq_matching
         push!(topeqs, eq)
     end
     sort!(topeqs) # Matching assigns each equation to at most one variable.
-    iscand(v) = var_to_diff[v] === nothing && diff_to_var[v] !== nothing &&
-                is_present(structure, v)
 
     # union-find over equations, joined through shared candidate derivatives
     components = IntDisjointSet(neqs)
     owner = Dict{Int, Int}()
     for eq in topeqs, v in 𝑠neighbors(graph, eq)
-        iscand(v) || continue
+        is_dummy_candidate(structure, v) || continue
         o = get(owner, v, 0)
         if o == 0
             owner[v] = eq
@@ -710,7 +722,7 @@ function priority_dummy_derivatives!(structure::SystemStructure, var_eq_matching
     for eqs in sort!(collect(values(blocks)); by = first)
         empty!(vars)
         for eq in eqs, v in 𝑠neighbors(graph, eq)
-            iscand(v) && push!(vars, v)
+            is_dummy_candidate(structure, v) && push!(vars, v)
         end
         sort!(unique!(vars))
         isempty(eqs) && continue

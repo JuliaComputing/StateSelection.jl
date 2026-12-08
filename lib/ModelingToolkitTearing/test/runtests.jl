@@ -418,17 +418,17 @@ end
 @testset "Preferred states cannot force additional differentiation" begin
     # `vB` has no derivative in the ordinary Pantelides prolongation. A preference
     # must not force a derivative solely to make that algebraic coordinate eligible.
-    @variables s(t) v(t) a(t) sB(t) [state_priority = 10] vB(t) [state_priority = 10]
+    @variables s(t) v(t) a(t) sB(t) [state_priority = 50] vB(t) [state_priority = 50]
     @parameters c = 1.0 k = 2.0
     eqs = [D(s) ~ v, D(v) ~ a, a ~ -k * s, sB ~ s - c, vB ~ D(sB)]
     @named sys = System(eqs, t)
     states(csys) = Set(u for (u, eq) in zip(unknowns(csys), equations(csys))
                        if ModelingToolkit.isdiffeq(eq))
     @test issetequal(states(mtkcompile(sys)), [s, v])
-    preferred = states(mtkcompile(sys; preferred_states_threshold = 10))
+    preferred = states(mtkcompile(sys; preferred_states_threshold = 50))
     @test length(preferred) == 2
     @test vB ∉ preferred
-    for symbolic in (false, true), threshold in (nothing, 10, 11)
+    for symbolic in (false, true), threshold in (nothing, 50, 51)
         compiled = mtkcompile(sys; preferred_states_threshold = threshold,
             allow_symbolic = symbolic)
         @test length(states(compiled)) == 2
@@ -444,13 +444,13 @@ end
 
 @testset "Preferences do not promote invalid coordinate charts" begin
     for balanced in (false, true)
-        @variables x(t) v(t) y(t) [state_priority = 10]
+        @variables x(t) v(t) y(t) [state_priority = 50]
         states(csys) = Set(u for (u, eq) in zip(unknowns(csys), equations(csys))
                            if ModelingToolkit.isdiffeq(eq))
         @testset "Flat branch of a piecewise coordinate" begin
             @named sys = System([D(x) ~ 1, y ~ ifelse(x > 0.5, x, 0.5)], t)
             default = mtkcompile(sys; allow_symbolic = true)
-            preferred = mtkcompile(sys; preferred_states_threshold = 10, balanced_preferred_states = balanced, allow_symbolic = true)
+            preferred = mtkcompile(sys; preferred_states_threshold = 50, balanced_preferred_states = balanced, allow_symbolic = true)
             @test issetequal(states(default), [x])
             @test isequal(states(preferred), states(default))
             @test isequal(equations(preferred), equations(default))
@@ -468,7 +468,7 @@ end
         @testset "Oscillator through a singular squared coordinate" begin
             @named sys = System([D(x) ~ v, D(v) ~ -x, y ~ x^2], t)
             default = mtkcompile(sys; allow_symbolic = true)
-            preferred = mtkcompile(sys; preferred_states_threshold = 10, balanced_preferred_states = balanced, allow_symbolic = true)
+            preferred = mtkcompile(sys; preferred_states_threshold = 50, balanced_preferred_states = balanced, allow_symbolic = true)
             @test issetequal(states(default), [x, v])
             @test isequal(states(preferred), states(default))
             @test isequal(equations(preferred), equations(default))
@@ -503,7 +503,7 @@ end
     # cannot hide additional prolongation.
     baseline_ts = TearingState(sys)
     baseline_result, _ = StateSelection.dummy_derivative_graph!(baseline_ts)
-    for threshold in (0, 10)
+    for threshold in (1, 50)
         ts = TearingState(sys)
         result, _ = StateSelection.dummy_derivative_graph!(ts;
             state_priority = _ -> 0, preferred_states_threshold = threshold)
@@ -517,7 +517,7 @@ end
         abstol = 1e-9, reltol = 1e-9, saveat = 0.01,
             initializealg = SciMLBase.CheckInit())
     @test SciMLBase.successful_retcode(reference_sol)
-    for threshold in (nothing, 0, 10)
+    for threshold in (nothing, 1, 50)
         compiled = mtkcompile(sys; preferred_states_threshold = threshold)
         @test isequal(states(compiled), states(default))
         @test isequal(unknowns(compiled), unknowns(default))
@@ -531,7 +531,7 @@ end
         end
     end
     for threshold in (:a, "10", 1 + 2im, 10.0, 10 // 1)
-        @test_throws ArgumentError("preferred_states_threshold must be an integer or nothing") mtkcompile(
+        @test_throws ArgumentError("preferred_states_threshold must be a non-Bool integer or nothing") mtkcompile(
             sys; preferred_states_threshold = threshold)
     end
 end
@@ -1111,6 +1111,27 @@ no_residual_value(m::NoResidualMode) = Float64(Int(m))
         @test_throws MTKTearing.NoResidualEquationError mtkcompile(sys)
         @named sys = System([D(x) ~ -y, a ~ x, y ~ a], t)
         @test_throws MTKTearing.NoResidualEquationError mtkcompile(sys)
+    end
+end
+
+@testset "Preferred candidate changes compiled states" begin
+    @variables x(t) y(t) [state_priority = 50] w(t)
+    @named sys = System([D(x) ~ -x, x^3 + y ~ 0, D(y) ~ w], t)
+    states(csys) = Set(u for (u, eq) in zip(unknowns(csys), equations(csys))
+                       if ModelingToolkit.isdiffeq(eq))
+    default = mtkcompile(sys; preferred_states_threshold = nothing)
+    preferred = mtkcompile(sys; preferred_states_threshold = 50)
+    @test issetequal(states(default), [x])
+    @test issetequal(states(preferred), [y])
+    inactive = mtkcompile(sys; preferred_states_threshold = 51)
+    @test issetequal(states(inactive), [x])
+    for compiled in (default, preferred, inactive)
+        sol = solve(ODEProblem(compiled, [x => 1.0, y => -1.0, w => 3.0],
+                (0.0, 0.1)), Rodas5P(); abstol = 1e-10, reltol = 1e-10,
+            saveat = 0.01, initializealg = SciMLBase.CheckInit())
+        @test SciMLBase.successful_retcode(sol)
+        @test sol[x] ≈ exp.(-sol.t) atol = 1e-8
+        @test sol[y] ≈ -exp.(-3 .* sol.t) atol = 1e-8
     end
 end
 
