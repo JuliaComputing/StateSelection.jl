@@ -197,8 +197,11 @@ Keyword arguments:
   Enables block-level dummy selection among candidates exposed by ordinary Pantelides.
   With balanced_preferred_states=false it never adds derivatives: priorities are
   best effort among existing differentiated candidates.
-  Any threshold enables block selection, even if no priority reaches it.
-  Without balanced promotion, the value is only checked against `nothing`.
+  Block selection activates only when an eligible highest derivative reaches the
+  positive integer cutoff after extending priorities along its derivative chain.
+  Use 50 for Dyad levels: never = -100, avoid = -50, default = 0,
+  prefer = 50, always = 100. Negative priorities become dummy derivatives before
+  default priorities, subject to rank constraints. MTK rounds priorities to Int.
   Symbolic solvability is independent: downstream `allow_symbolic = true` may be needed
   to solve equations with variable-dependent coefficients, irrespective of priorities.
 """
@@ -256,6 +259,9 @@ function dummy_derivative_graph!(state::TransformationState, jac = nothing;
         original_priority(v) >= 100 && throw(ArgumentError(
             "Always variable $(preferred_variable_name(state,v)) was not selected after dummy selection"))
     end
+    # Defensive: this fallback is unreachable for regular systems satisfying the
+    # current guard/certificate invariants. Retain it for backend or invariant
+    # failures so an incomplete chart cannot silently escape into generated code.
     if !isempty(missing)
         any(original_priority(v) >= 100 for c in certificates for (v,_) in c.plans) &&
             throw(ArgumentError("Cannot discard an incomplete preferred chart while preserving always states"))
@@ -316,7 +322,8 @@ struct PreferredCoordinateCertificate
     certified::Bool
 end
 
-function preferred_coordinate_certificates(state, plans, jac, priority, forced)
+function preferred_coordinate_certificates(state, plans, jac, priority, forced;
+        rejection_reasons = Dict{Int,String}())
     certificates = PreferredCoordinateCertificate[]
     for (v,e) in plans
         vars = collect(𝑠neighbors(state.structure.graph, e))
@@ -451,14 +458,15 @@ function balanced_preferred!(state, jac, priority, threshold;
         end
     end
     sort!(plans; by = p -> (priority(p[1]), -p[1]), rev = true)
-    certificates = preferred_coordinate_certificates(state, plans, jac, priority, forced)
+    rejection_reasons = Dict{Int,String}()
+    certificates = preferred_coordinate_certificates(state, plans, jac, priority, forced; rejection_reasons)
     certified = BitSet(v for c in certificates for (v,_) in c.plans)
     for (v,e) in plans
         v in certified && continue
         if forced(v)
-            throw(ArgumentError("Cannot identify a coordinate block for always variable $(preferred_variable_name(state,v))"))
+            throw(ArgumentError("Cannot identify a coordinate block for always variable $(preferred_variable_name(state,v)): $(get(rejection_reasons,v,"not provably invertible"))"))
         else
-            preferred_promotion_diagnostic(state, v, "not provably invertible")
+            preferred_promotion_diagnostic(state, v, get(rejection_reasons,v,"not provably invertible"))
         end
     end
     accepted = guard_preferred_surplus(state, certificates, priority; jac)

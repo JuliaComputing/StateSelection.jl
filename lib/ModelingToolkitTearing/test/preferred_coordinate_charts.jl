@@ -38,7 +38,7 @@ end
         @test any(v -> isequal(v,q), unknowns(compiled))
         prob = ODEProblem(compiled,[x=>0.,q=>(isequal(coordinate,x^2) ? 0. : 0.5)],(0.,1.))
         if checked
-            @test !isempty(MTKBase.get_assertions(compiled))
+            @test length(MTKBase.get_assertions(compiled)) == 1
             @test_throws r"state chart for .* singular at t=" solve(prob,Rodas5P();
                 initializealg=SciMLBase.CheckInit())
             regular = ODEProblem(compiled,[x=>1.,q=>1.],(0.,0.01))
@@ -136,7 +136,6 @@ end
         @test iszero(Symbolics.simplify(MTKTearing.coordinate_determinant(ts,plans,pivots)-1))
         @test !MTKTearing.constant_regular_coordinate(ts,plans,pivots)
     end
-    @test [sqrt(2)*cos(0.),sqrt(2)*sin(0.)] ≈ [sqrt(2)*cos(2pi),sqrt(2)*sin(2pi)] atol=1e-14
 end
 
 @testset "Both coordinate determinants are checked" begin
@@ -224,4 +223,23 @@ end
         ifelse(MTKTearing.state_chart_regular(x,0.,"q",1e-8),x^2,NaN)
     end
     @test derivative == 4.
+end
+
+@testset "Mandatory nonsmooth charts explain check limitations" begin
+    @variables x(t) q(t) [state_priority=100]
+    @named sys = System([D(x)~1,q~x+floor(x)],t)
+    compiled = @test_logs (:warn,r"smoothness is not established.*determinant checks cannot detect jumps") mtkcompile(sys;
+        preferred_states_threshold=50,balanced_preferred_states=true)
+    @test isempty(MTKBase.get_assertions(compiled))
+end
+
+@testset "Never-level spectators explain chart rejection" begin
+    @variables x(t) y(t) theta(t) [state_priority=-100] u(t) [state_priority=50] w(t) [state_priority=50]
+    @named sys = System([D(x)~-x,D(y)~-2y,D(theta)~1,
+        u~cos(theta)*x-sin(theta)*y,w~sin(theta)*x+cos(theta)*y],t)
+    reference = mtkcompile(sys)
+    compiled = @test_logs (:info,r"never-level spectator theta\(t\) blocks") (:info,r"never-level spectator theta\(t\) blocks") mtkcompile(sys;
+        preferred_states_threshold=50,balanced_preferred_states=true)
+    @test isequal(unknowns(compiled),unknowns(reference))
+    @test isequal(equations(compiled),equations(reference))
 end

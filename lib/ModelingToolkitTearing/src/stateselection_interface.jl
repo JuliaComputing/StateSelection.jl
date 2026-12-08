@@ -540,15 +540,17 @@ function coordinate_determinant(ts::TearingState, plans, pivots)
     return Symbolics.simplify(J[1,1]*J[2,2] - J[1,2]*J[2,1]; expand=true)
 end
 
+function nonzero_constant_determinant(det)
+    det = unwrap(det)
+    SU.isconst(det) || return false
+    value = unwrap_const(det)
+    return value isa Real && isfinite(value) && !iszero(value)
+end
+
 function constant_regular_coordinate(ts, plans, pivots)
     joint_affine_coordinates(ts,plans,pivots) || return false
-    for columns in (pivots,first.(plans))
-        det = unwrap(coordinate_determinant(ts,plans,columns))
-        SU.isconst(det) || return false
-        value = unwrap_const(det)
-        value isa Real && isfinite(value) && !iszero(value) || return false
-    end
-    return true
+    return all(columns -> nonzero_constant_determinant(coordinate_determinant(ts,plans,columns)),
+        (pivots,first.(plans)))
 end
 
 function constant_affine_coordinate(ts, plans)
@@ -559,7 +561,8 @@ function constant_affine_coordinate(ts, plans)
     end
 end
 
-function StateSelection.preferred_coordinate_certificates(ts::TearingState, plans, jac, priority, forced)
+function StateSelection.preferred_coordinate_certificates(ts::TearingState, plans, jac, priority, forced;
+        rejection_reasons = Dict{Int,String}())
     Certificate = StateSelection.PreferredCoordinateCertificate
     certificates = Certificate[]
     covered = BitSet()
@@ -588,7 +591,14 @@ function StateSelection.preferred_coordinate_certificates(ts::TearingState, plan
                 SU._iszero(coordinate_determinant(ts,[p,q],[p[1],q[1]])) && continue
             end
             spectators = constant_affine_coordinate(ts,[p,q]) ? Int[] : setdiff(all_sources,pivots)
-            any(v -> priority(v) <= -100,spectators) && continue
+            blocked = filter(v -> priority(v) <= -100,spectators)
+            if !isempty(blocked)
+                reason = "never-level spectator $(join((ts.fullvars[v] for v in blocked), ", ")) blocks the coordinate chart"
+                for (v,_) in (p,q)
+                    rejection_reasons[v] = reason
+                end
+                continue
+            end
             push!(certificates,Certificate([p,q],pivots,spectators,certified))
             union!(covered,(p[1],q[1]))
             break
@@ -598,7 +608,7 @@ function StateSelection.preferred_coordinate_certificates(ts::TearingState, plan
         v,e = p
         v in covered && continue
         if forced(v) && v in coupled_forced
-            throw(ArgumentError("Cannot identify a joint source block for always coordinate $(ts.fullvars[v])"))
+            throw(ArgumentError("Cannot identify a joint source block for always coordinate $(ts.fullvars[v]): $(get(rejection_reasons,v,"no unambiguous joint source block"))"))
         end
         all_sources = sort(sources(p);by = w -> (priority(w),w))
         for pivot in all_sources
@@ -606,7 +616,11 @@ function StateSelection.preferred_coordinate_certificates(ts::TearingState, plan
             certified = constant_regular_coordinate(ts,[p],[pivot])
             certified || forced(v) || continue
             spectators = constant_affine_coordinate(ts,[p]) ? Int[] : setdiff(all_sources,[pivot])
-            any(w -> priority(w) <= -100,spectators) && continue
+            blocked = filter(w -> priority(w) <= -100,spectators)
+            if !isempty(blocked)
+                rejection_reasons[v] = "never-level spectator $(join((ts.fullvars[w] for w in blocked), ", ")) blocks the coordinate chart"
+                continue
+            end
             push!(certificates,Certificate([p],[pivot],spectators,certified))
             break
         end
@@ -623,13 +637,16 @@ function StateSelection.prepare_preferred_coordinate!(ts::TearingState, certific
     source_det = coordinate_determinant(ts,certificate.plans,certificate.pivots)
     preferred_det = coordinate_determinant(ts,certificate.plans,first.(certificate.plans))
     names = join((StateSelection.preferred_variable_name(ts,v) for (v,_) in certificate.plans),", ")
-    @warn "Always state chart for $names is not provably invertible; Jacobian determinants: source=$source_det, preferred=$preferred_det"
+    smooth = all(p -> smooth_coordinate_expression(equation_residual(equations(ts)[p[2]]),ts.fullvars),certificate.plans)
+    smoothness = smooth ? "" : "; smoothness is not established, and determinant checks cannot detect jumps"
+    @warn "Always state chart for $names is not provably invertible; Jacobian determinants: source=$source_det, preferred=$preferred_det$smoothness"
     if length(certificate.plans) > 1 && allow_symbolic
         throw(ArgumentError("Uncertified coupled state charts require allow_symbolic=false to preserve block solving"))
     end
     if check_state_charts
         checks = copy(MTKBase.get_assertions(ts.sys))
         for det in (source_det,preferred_det)
+            nonzero_constant_determinant(det) && continue
             condition = state_chart_regular(det,MTKBase.get_iv(ts.sys),names,Float64(state_chart_tolerance))
             checks[unwrap(condition)] = "state chart for $names is singular"
         end
@@ -682,6 +699,9 @@ function StateSelection.finish_preferred_coordinate!(ts::TearingState, certifica
                     rem_edge!(sg,row,v)
                 end
             end
+            # Seed a temporary incidence superset. The solvability pass below
+            # removes zero coefficients (may_be_zero=true) and adds only actual
+            # solvable edges; no matching or index reduction sees the superset.
             for v in candidates
                 add_edge!(graph,row,v)
             end
