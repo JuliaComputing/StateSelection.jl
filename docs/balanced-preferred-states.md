@@ -9,6 +9,9 @@ The prototype falls back to default selection for both nonlinear maps.
 Initial-point checks cannot protect against a singularity encountered later.
 General nonlinear promotion and global rank guarantees remain outside this prototype.
 
+This records the initial prototype. See [the current promotion design](preferred-state-promotion.md)
+for the surplus guard, block certificates and mandatory-chart checks.
+
 ## Root causes and counts
 
 Counts below include all original equations and all derivative variables; E/U

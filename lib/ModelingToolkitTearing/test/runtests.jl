@@ -16,6 +16,8 @@ using ForwardDiff
 using LinearAlgebra
 import ModelingToolkitBase as MTKBase
 
+include("preferred_coordinate_charts.jl")
+
 @testset "`InferredDiscrete` validation" begin
     k = ShiftIndex()
     @variables x(t) y(t)

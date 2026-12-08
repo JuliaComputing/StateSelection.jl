@@ -495,3 +495,106 @@ function StateSelection.preferred_coordinate_coefficients(ts::TearingState, eq, 
     end
     return coeffs
 end
+
+# Compile-time proof only. A constant determinant proves local regularity; we
+# additionally require affine dependence on the pivot coordinates, which gives
+# a global inverse for each value of the retained spectator states.
+function coordinate_determinant(ts::TearingState, plans, pivots)
+    residuals = [equation_residual(equations(ts)[e]) for (_,e) in plans]
+    J = [Symbolics.derivative(r, ts.fullvars[v]) for r in residuals, v in pivots]
+    length(pivots) == 1 && return Symbolics.simplify(only(J); expand=true)
+    length(pivots) == 2 || error("Unsupported coordinate certificate size")
+    return Symbolics.simplify(J[1,1]*J[2,2] - J[1,2]*J[2,1]; expand=true)
+end
+
+function constant_regular_coordinate(ts, plans, pivots)
+    coordinates = vcat(pivots,first.(plans))
+    # Require joint affine dependence on both sides of the coordinate definition.
+    # A constant source pivot alone would incorrectly certify y^2=x.
+    for (_,e) in plans, v in coordinates
+        a = Symbolics.derivative(equation_residual(equations(ts)[e]),ts.fullvars[v])
+        for w in coordinates
+            SU._iszero(Symbolics.simplify(Symbolics.derivative(a,ts.fullvars[w]))) || return false
+        end
+    end
+    for columns in (pivots,first.(plans))
+        det = unwrap(coordinate_determinant(ts,plans,columns))
+        SU.isconst(det) || return false
+        value = unwrap_const(det)
+        value isa Real && isfinite(value) && !iszero(value) || return false
+    end
+    return true
+end
+
+function StateSelection.preferred_coordinate_certificates(ts::TearingState, plans, jac)
+    Certificate = StateSelection.PreferredCoordinateCertificate
+    certificates = Certificate[]
+    covered = BitSet()
+    # Single affine rows, including spectator-dependent coefficients whose pivot
+    # derivative simplifies to a constant, are inexpensive to recognize.
+    for (v,e) in plans
+        vars = collect(𝑠neighbors(ts.structure.graph,e))
+        sources = filter(!=(v), vars)
+        coefficients = StateSelection.preferred_coordinate_coefficients(ts,e,vars,jac)
+        if coefficients !== nothing && all(!iszero,coefficients)
+            push!(certificates,Certificate([(v,e)],sources[1:1],sources[2:end],true))
+            push!(covered,v)
+            continue
+        end
+        for pivot in sources
+            constant_regular_coordinate(ts, [(v,e)], [pivot]) || continue
+            push!(certificates, Certificate([(v,e)], [pivot], setdiff(sources,[pivot]),true))
+            push!(covered,v)
+            break
+        end
+    end
+    # Planar blocks are atomic. Searching pairs also recognizes a rotation written
+    # in expanded sin/cos form, without relying on function names or row order.
+    for i in eachindex(plans), j in (i+1):length(plans)
+        p,q = plans[i],plans[j]
+        (p[1] in covered || q[1] in covered) && continue
+        sources = sort!(unique!(vcat(collect(𝑠neighbors(ts.structure.graph,p[2])),
+            collect(𝑠neighbors(ts.structure.graph,q[2])))))
+        filter!(v -> v != p[1] && v != q[1], sources)
+        found = false
+        for a in eachindex(sources), b in (a+1):length(sources)
+            pivots = [sources[a],sources[b]]
+            constant_regular_coordinate(ts,[p,q],pivots) || continue
+            push!(certificates,Certificate([p,q],pivots,setdiff(sources,pivots),true))
+            union!(covered,(p[1],q[1]))
+            found = true
+            break
+        end
+        found || continue
+    end
+    return certificates
+end
+
+# A concrete scalar call is embedded in generated RHS code via assertions. It
+# returns true, or throws before MTK's default NaN assertion handling is reached.
+function state_chart_regular(det::Real, time::Real, name::String, tolerance::Real)::Bool
+    if !isfinite(det) || abs(det) <= tolerance
+        throw(ErrorException("state chart for $name singular at t=$time (determinant=$det)"))
+    end
+    return true
+end
+@register_symbolic state_chart_regular(det::Real, time::Real, name::String, tolerance::Real)::Bool
+
+function StateSelection.prepare_preferred_coordinate!(ts::TearingState, certificate;
+        check_state_charts, state_chart_tolerance)
+    certificate.certified && return nothing
+    source_det = coordinate_determinant(ts,certificate.plans,certificate.pivots)
+    preferred_det = coordinate_determinant(ts,certificate.plans,first.(certificate.plans))
+    det = Symbolics.simplify(source_det / preferred_det; expand=true)
+    names = join((StateSelection.preferred_variable_name(ts,v) for (v,_) in certificate.plans),", ")
+    @warn "Always state chart for $names is not provably invertible; Jacobian determinant: $det"
+    if check_state_charts
+        condition = state_chart_regular(det,MTKBase.get_iv(ts.sys),names,Float64(state_chart_tolerance))
+        checks = copy(MTKBase.get_assertions(ts.sys))
+        checks[unwrap(condition)] = "state chart for $names is singular"
+        sys = ts.sys
+        @set! sys.assertions = checks
+        ts.sys = sys
+    end
+    return nothing
+end

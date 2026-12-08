@@ -182,10 +182,15 @@ Run [`pantelides!`](@ref) on `state` and then select dummy derivatives with
 Other keyword arguments are forwarded to [`find_solvables!`](@ref) and [`pantelides!`](@ref).
 
 Keyword arguments:
-- `balanced_preferred_states`: experimental Boolean (default `false`). With a
-  threshold, prolong certified affine coordinate definitions once; uncertified
-  coordinates fall back to ordinary selection. Requires a constant-coefficient
-  backend certificate or the exact integer Jacobian callback.
+- `balanced_preferred_states`: opt-in Boolean (default `false`). With a threshold,
+  prolong certified coordinate definitions once, subject to a structural surplus
+  guard. The core supports exact integer-affine certificates; backends may certify
+  wider coordinate blocks. Uncertified preferences retain default selection.
+- `always_states_threshold`: temporary integer adapter for mandatory preferences.
+  Requires balanced promotion and a preferred threshold. Uncertified charts emit
+  a warning; `check_state_charts=true` installs a backend runtime assertion.
+- `state_chart_tolerance`: finite nonnegative determinant tolerance for checks
+  (default `sqrt(eps(Float64))`). Checks run at RHS evaluations, not as events.
 - `state_priority`: a function taking the index of a variable and returning its priority.
   Higher priority variables are more likely to be chosen as states.
 - `preferred_states_threshold`: opt-in integer threshold, defaults to `nothing`.
@@ -193,27 +198,57 @@ Keyword arguments:
   With balanced_preferred_states=false it never adds derivatives: priorities are
   best effort among existing differentiated candidates.
   Any threshold enables block selection, even if no priority reaches it.
-  After type validation, the value is currently only checked against `nothing`.
+  Without balanced promotion, the value is only checked against `nothing`.
   Symbolic solvability is independent: downstream `allow_symbolic = true` may be needed
   to solve equations with variable-dependent coefficients, irrespective of priorities.
 """
 function dummy_derivative_graph!(state::TransformationState, jac = nothing;
         state_priority = nothing, log = Val(false),
-        preferred_states_threshold = nothing, balanced_preferred_states::Bool = false, kwargs...)
+        preferred_states_threshold = nothing, balanced_preferred_states::Bool = false,
+        always_states_threshold = nothing, check_state_charts::Bool = true,
+        state_chart_tolerance::Real = sqrt(eps(Float64)), kwargs...)
     if preferred_states_threshold !== nothing && !(preferred_states_threshold isa Integer)
         throw(ArgumentError("preferred_states_threshold must be an integer or nothing"))
     end
+    always_states_threshold === nothing || always_states_threshold isa Integer ||
+        throw(ArgumentError("always_states_threshold must be an integer or nothing"))
+    if always_states_threshold !== nothing &&
+            (!balanced_preferred_states || preferred_states_threshold === nothing || state_priority === nothing)
+        throw(ArgumentError("always_states_threshold requires balanced promotion, preferred_states_threshold and state_priority"))
+    end
+    isfinite(state_chart_tolerance) && state_chart_tolerance >= 0 ||
+        throw(ArgumentError("state_chart_tolerance must be finite and nonnegative"))
     state.structure.solvable_graph === nothing && find_solvables!(state; kwargs...)
     complete!(state.structure)
+    protected = BitSet()
+    always_vars = BitSet()
     if balanced_preferred_states && preferred_states_threshold !== nothing && state_priority !== nothing
-        balanced_preferred!(state, jac, state_priority, preferred_states_threshold; kwargs...)
+        # Expose hidden constraints first. Only this ordinary reduction may precede
+        # the surplus guard; preference-induced derivatives are planned afterward.
+        pantelides!(state; kwargs...)
+        protected, always_vars = balanced_preferred!(state, jac, state_priority, preferred_states_threshold;
+            always_states_threshold, check_state_charts, state_chart_tolerance, kwargs...)
+        # The block selector combines priorities along a derivative chain. Protect
+        # every member so a soft negative derivative priority cannot undo the proof.
+        for v in collect(protected)
+            while (v = state.structure.var_to_diff[v]) !== nothing
+                push!(protected,v)
+            end
+        end
+        original_priority = state_priority
+        state_priority = v -> v in protected ? Inf : v in always_vars ? floatmax(Float64) : Float64(original_priority(v))
     end
     var_eq_matching = complete(pantelides!(state; kwargs...))
     # NOTE: `get_mm` must be queried after `pantelides!`, which extends the
     # linear subsystem matrix with differentiated rows (`eq_derivative!`).
-    dummy_derivative_graph!(
+    result = dummy_derivative_graph!(
         state.structure, var_eq_matching, jac, state_priority, log; mm = get_mm(state),
         priority_blocks = preferred_states_threshold !== nothing)
+    for v in always_vars
+        result[1].var_eq_matching[v] isa SelectedState ||
+            throw(ArgumentError("Always variable $(preferred_variable_name(state,v)) could not be selected as a state"))
+    end
+    return result
 end
 
 # A backend may certify constant coefficients more broadly than the integer
@@ -233,11 +268,43 @@ function preferred_promotion_diagnostic(state, v, reason)
     @info "Preferred variable $(preferred_variable_name(state, v)) was not promoted: $reason"
 end
 
-# Greedily reserve unmatched variables in priority order. An unsuccessful augmenting
-# path identifies a saturated structural block, even when that block is embedded in
-# a larger connected system with unrelated free states. No derivatives are added here.
-function guard_preferred_surplus(state, plans, priority)
-    isempty(plans) && return plans
+struct PreferredCoordinateCertificate
+    plans::Vector{Tuple{Int,Int}}
+    pivots::Vector{Int}
+    spectators::Vector{Int}
+    certified::Bool
+end
+
+function preferred_coordinate_certificates(state, plans, jac)
+    certificates = PreferredCoordinateCertificate[]
+    for (v,e) in plans
+        vars = collect(𝑠neighbors(state.structure.graph, e))
+        coeffs = preferred_coordinate_coefficients(state, e, vars, jac)
+        coeffs === nothing && continue
+        all(!iszero, coeffs) || continue
+        sources = filter(!=(v), vars)
+        push!(certificates, PreferredCoordinateCertificate([(v,e)], sources[1:1],
+            sources[2:end], true))
+    end
+    return certificates
+end
+
+# Backends provide the determinant expression and register an optional generated check.
+function prepare_preferred_coordinate! end
+function prepare_preferred_coordinate!(state::TransformationState, certificate;
+        check_state_charts, kwargs...)
+    if !certificate.certified
+        check_state_charts && throw(ArgumentError("This backend cannot generate state chart checks"))
+        @warn "Always state chart is not provably invertible; backend cannot display its Jacobian determinant"
+    end
+    return nothing
+end
+
+# Reserve unmatched variables without changing the differentiation graph. Failed
+# augmentations find saturated blocks, including blocks inside a connected model.
+# A certificate is atomic: dropping half of a coordinate block invalidates its proof.
+function guard_preferred_surplus(state, certificates, priority)
+    isempty(certificates) && return certificates
     graph = state.structure.graph
     matching = Matching(ndsts(graph))
     forbidden = BitSet()
@@ -248,64 +315,104 @@ function guard_preferred_surplus(state, plans, priority)
         construct_augmenting_path!(matching, graph, e, _ -> true, colors) ||
             throw(InvalidSystemException("Cannot promote preferred states in a structurally singular incidence graph"))
     end
-    accepted = eltype(plans)[]
-    for plan in sort(plans; by = p -> (priority(p[1]), -p[1]), rev = true)
-        v = plan[1]
-        push!(forbidden, v)
-        e = matching[v]
-        if e isa Int
-            saved = copy(matching)
+    accepted = eltype(certificates)[]
+    for certificate in sort(certificates;
+            by = c -> (minimum(priority(v) for (v,_) in c.plans), -minimum(first, c.plans)), rev = true)
+        saved = copy(matching)
+        saved_forbidden = copy(forbidden)
+        possible = true
+        # Retained spectators consume freedom too. Two charts must not each
+        # borrow an angle/state that the other's proof also requires retaining.
+        requested = unique(vcat(first.(certificate.plans),certificate.spectators))
+        for v in requested
+            v in forbidden && continue
+            push!(forbidden, v)
+            e = matching[v]
+            e isa Int || continue
             matching[v] = unassigned
             fill!(colors, false)
             if !construct_augmenting_path!(matching, graph, e, w -> !(w in forbidden), colors)
-                matching = saved
-                delete!(forbidden, v)
-                preferred_promotion_diagnostic(state, v, "surplus")
-                continue
+                possible = false
+                break
             end
         end
-        push!(accepted, plan)
+        if possible
+            push!(accepted, certificate)
+        else
+            matching = saved
+            forbidden = saved_forbidden
+            for (v,_) in certificate.plans
+                preferred_promotion_diagnostic(state, v, "surplus")
+            end
+        end
     end
     return accepted
 end
 
 """
-Plan affine coordinate promotion, reserve structural freedom in priority order,
-and only then differentiate. Uncertified coordinates retain default selection.
+Plan coordinate promotion, reserve structural freedom in priority order, and only
+then differentiate. Uncertified preferences retain default selection; an explicit
+always threshold permits unchecked charts with a backend-generated optional guard.
 """
-function balanced_preferred!(state, jac, priority, threshold; kwargs...)
+function balanced_preferred!(state, jac, priority, threshold;
+        always_states_threshold = nothing, check_state_charts = true,
+        state_chart_tolerance = sqrt(eps(Float64)), kwargs...)
     s = state.structure
     plans = Tuple{Int,Int}[]
+    forced(v) = always_states_threshold !== nothing && priority(v) >= always_states_threshold
     for v in 1:ndsts(s.graph)
         s.var_to_diff[v] === nothing || continue
         invview(s.var_to_diff)[v] === nothing || continue
         priority(v) >= threshold || continue
-        reason = "not differentiable"
         if !is_only_discrete(s)
             candidates = sort(collect(𝑑neighbors(s.graph, v));
                 by = e -> (length(𝑠neighbors(s.graph, e)), e))
             for e in candidates
                 s.eq_to_diff[e] === nothing || continue
-                vars = collect(𝑠neighbors(s.graph, e))
-                others = filter(!=(v), vars)
+                others = filter(!=(v), collect(𝑠neighbors(s.graph, e)))
                 isempty(others) && continue
                 all(w -> s.var_to_diff[w] !== nothing, others) || continue
                 all(w -> invview(s.var_to_diff)[w] === nothing, others) || continue
-                reason = "not provably invertible"
-                coeffs = preferred_coordinate_coefficients(state, e, vars, jac)
-                coeffs === nothing && continue
-                all(!iszero, coeffs) || continue
                 push!(plans, (v,e))
                 break
             end
         end
-        any(p -> p[1] == v, plans) || preferred_promotion_diagnostic(state, v, reason)
+        if !any(p -> p[1] == v, plans)
+            forced(v) && throw(ArgumentError("Always variable $(preferred_variable_name(state,v)) is not differentiable"))
+            preferred_promotion_diagnostic(state, v, "not differentiable")
+        end
     end
-    for (v,e) in guard_preferred_surplus(state, plans, priority)
+    sort!(plans; by = p -> (priority(p[1]), -p[1]), rev = true)
+    certificates = preferred_coordinate_certificates(state, plans, jac)
+    certified = BitSet(v for c in certificates for (v,_) in c.plans)
+    for (v,e) in plans
+        v in certified && continue
+        if forced(v)
+            sources = filter(!=(v), collect(𝑠neighbors(s.graph,e)))
+            push!(certificates, PreferredCoordinateCertificate([(v,e)], sources[1:1], sources[2:end], false))
+        else
+            preferred_promotion_diagnostic(state, v, "not provably invertible")
+        end
+    end
+    accepted = guard_preferred_surplus(state, certificates, priority)
+    for (v,_) in plans
+        forced(v) || continue
+        any(c -> any(p -> p[1] == v,c.plans),accepted) ||
+            throw(ArgumentError("Always variable $(preferred_variable_name(state,v)) is surplus"))
+    end
+    protected = BitSet()
+    always_vars = BitSet()
+    # Finish every proof/check before mutation, so failure cannot leave a half-chart.
+    for c in accepted
+        prepare_preferred_coordinate!(state, c; check_state_charts, state_chart_tolerance)
+        union!(protected, c.spectators)
+        union!(always_vars, (v for (v,_) in c.plans if forced(v)))
+    end
+    for c in accepted, (v,e) in c.plans
         var_derivative!(state, v)
         eq_derivative!(state, e; kwargs...)
     end
-    return nothing
+    return protected, always_vars
 end
 
 struct DummyDerivativeSummary
