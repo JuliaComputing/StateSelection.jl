@@ -789,6 +789,56 @@ end
     @test_nowarn TearingState(cl)
 end
 
+@testset "`x[k]` with a parameter `k` is incident on every element of `x`" begin
+    @variables x[1:3] y
+    @parameters k::Int = 3
+    xs = collect(x)
+    for eq in [0 ~ y^3 + y - x[k], 0 ~ 2x[1] - x[k] - 1]
+        eqs = [eq, 0 ~ y - 1, 0 ~ x[2]^3 + x[2] - 10, 0 ~ x[3]^3 + x[3] - 2]
+        ts = TearingState(System(eqs; name = :sys); sort_eqs = false)
+        x_idxs = [findfirst(isequal(unwrap(xi)), ts.fullvars)::Int for xi in xs]
+        @test all(j -> Graphs.has_edge(ts.structure.graph, BipartiteEdge(1, j)), x_idxs)
+        StateSelection.find_solvables!(ts)
+        # `x[k]` can be any element of `x`, so the incidence stays and the
+        # equation cannot be solved for an element of `x`
+        @test all(j -> Graphs.has_edge(ts.structure.graph, BipartiteEdge(1, j)), x_idxs)
+        @test !any(j -> Graphs.has_edge(ts.structure.solvable_graph, BipartiteEdge(1, j)), x_idxs)
+    end
+
+    # Substituting an observed `x ~ [x[1], 2, 1]` gives `[x[1], 2, 1][k]`, which cannot be
+    # linearly expanded
+    xk = SU.substitute(unwrap(x[k]), Dict(unwrap(x) => SU.array_literal((3,), unwrap(x[1]), 2, 1)))
+    ts = TearingState(System([0 ~ 3x[1] - xk - 1, 0 ~ y - 1]; name = :sys); sort_eqs = false)
+    StateSelection.find_solvables!(ts)
+    x1 = findfirst(isequal(unwrap(x[1])), ts.fullvars)::Int
+    @test Graphs.has_edge(ts.structure.graph, BipartiteEdge(1, x1))
+    @test !Graphs.has_edge(ts.structure.solvable_graph, BipartiteEdge(1, x1))
+end
+
+@testset "Inline linear SCCs do not solve for `x[1]` from `x[k]`" begin
+    @variables z(t)[1:2] a(t)
+    @parameters k::Int = 1
+    reassemble_alg = MTKTearing.DefaultReassembleAlgorithm(; inline_linear_sccs = true)
+    @mtkcompile sys = System([D(a) ~ -a, 0 ~ 3z[1] - z[k] - a, 0 ~ 2z[2] - 4], t) reassemble_alg = reassemble_alg
+    @test any(isequal(unwrap(z[1])), unknowns(sys))
+    @test !any(eq -> isequal(eq.lhs, unwrap(z[1])), observed(sys))
+end
+
+@testset "An equation with `[a, b][k]` stays solvable for its other variables" begin
+    @variables x(t)[1:2] a(t) b(t) c(t)
+    @parameters k::Int = 2
+    @mtkcompile sys = System([D(a) ~ -a, D(b) ~ -2b, 0 ~ x[1] - a, 0 ~ x[2] - b, D(c) ~ -x[k]], t)
+    @test length(unknowns(sys)) == 3
+    @test all(eq -> SU.iscall(eq.lhs) && SU.operation(eq.lhs) isa Differential, equations(sys))
+end
+
+@testset "Differentiating `x[k]` keeps the incidence on `D(x[i])`" begin
+    @variables x(t)[1:2] z(t)
+    @parameters k::Int = 1
+    @named sys = System([D(x[1]) ~ -x[1] + z, D(x[2]) ~ -2x[2] + z, 0 ~ x[k] - exp(-t)], t)
+    @test mtkcompile(sys) isa System
+end
+
 @testset "`inline_linear_sccs` does not eliminate irreducible variables" begin
     @variables x(t) y(t)
     @variables e(t) [irreducible = true]

@@ -933,6 +933,19 @@ function get_linear_scc_linsol(state::TearingState, alg_eqs::Vector{Int},
         b[eqidx] = subber(resid)
     end
 
+    # `x[k]` with a non-constant index can be any element of `x`, so the SCC is not linear
+    # in the elements of `x`.
+    for (eqidx, resid) in enumerate(b)
+        eqs_mask[eqidx] || continue
+        indexed = symbolically_indexed_vars(resid)
+        isempty(indexed) && continue
+        for (varidx, ivar) in enumerate(alg_vars)
+            vars_mask[varidx] || continue
+            v = fullvars[ivar]
+            (v in indexed || MTKBase.split_indexed_var(v)[1] in indexed) && return nothing
+        end
+    end
+
     for (varidx, var) in enumerate(vars)
         vars_mask[varidx] || continue
         lex = MTKBase.get_linear_expander_for!(sys, var, true)
