@@ -1025,3 +1025,54 @@ no_residual_value(m::NoResidualMode) = Float64(Int(m))
         @test_throws MTKTearing.NoResidualEquationError mtkcompile(sys)
     end
 end
+
+@testset "Derivatives of inputs are unknowns of index reduction" begin
+    # The value of an input is known; a derivative of an input that index reduction
+    # introduces is an unknown, determined by the equations.
+
+    # One joint with inertia J and the output r = L sin(phi) with commanded acceleration
+    # acmd; the angle phi and the velocity w are measured (inputs). The torque is the
+    # feedback-linearizing control law
+    # tau = J * (acmd + L sin(phi) w^2) / (L cos(phi)).
+    @parameters J = 2.0 L = 0.5
+    @variables phi(t) w(t) alpha(t) tau(t) r(t) rv(t) acmd(t)
+    eqs = [D(phi) ~ w, D(w) ~ alpha, J * alpha ~ tau, r ~ L * sin(phi), D(r) ~ rv,
+        D(rv) ~ acmd]
+    @named sys = System(eqs, t)
+    ssys = mtkcompile(sys; inputs = [phi, w, acmd], outputs = [tau])
+    @test isempty(unknowns(ssys))
+    f = ModelingToolkit.build_explicit_observed_function(
+        ssys, [tau]; inputs = [phi, w, acmd])
+    p = ModelingToolkit.MTKParameters(ssys, Dict(phi => 0.3, w => 0.7, acmd => 1.1))
+    @test only(f(Float64[], [0.3, 0.7, 1.1], p, 0.0)) ≈
+          2.0 * (1.1 + 0.5sin(0.3) * 0.7^2) / (0.5cos(0.3))
+
+    # An unused acceleration variable: `D(w) ~ alpha` with `alpha` in no other equation
+    @variables beta(t)
+    eqs = [D(phi) ~ w, D(w) ~ beta, r ~ L * sin(phi), D(r) ~ rv, D(rv) ~ acmd,
+        J * D(D(phi)) ~ tau]
+    @named sys = System(eqs, t)
+    ssys = mtkcompile(sys; inputs = [phi, w, acmd], outputs = [tau])
+    @test isempty(unknowns(ssys))
+
+    # Index reduction requires the derivative of `u`, which no equation determines
+    @variables x(t) y(t) u(t)
+    @named sys = System([D(x) ~ -x + y, x ~ u], t)
+    @test_throws StateSelection.InvalidSystemException mtkcompile(
+        sys; inputs = [u], outputs = [y])
+
+    # The equations constrain the value of the input `u`, not only its derivatives
+    @named sys = System([D(x) ~ -x, x ~ u, x ~ 2u], t)
+    @test_throws StateSelection.ExtraEquationsSystemException mtkcompile(sys; inputs = [u])
+
+    # The equations constrain the derivative of the input: D(u) = -2u
+    @named sys = System([D(x) ~ -x + y, x ~ u, x ~ 2u + y], t)
+    ssys = mtkcompile(sys; inputs = [u], outputs = [y])
+    @test isempty(unknowns(ssys))
+
+    # Inputs whose derivatives are not needed are unaffected
+    @variables v(t)
+    @named sys = System([D(x) ~ v, D(v) ~ acmd], t)
+    ssys = mtkcompile(sys; inputs = [acmd])
+    @test issetequal(unknowns(ssys), [x, v])
+end

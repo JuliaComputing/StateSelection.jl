@@ -182,7 +182,8 @@ function dummy_derivative_graph!(state::TransformationState, jac = nothing;
     # NOTE: `get_mm` must be queried after `pantelides!`, which extends the
     # linear subsystem matrix with differentiated rows (`eq_derivative!`).
     dummy_derivative_graph!(
-        state.structure, var_eq_matching, jac, state_priority, log; mm = get_mm(state))
+        state.structure, var_eq_matching, jac, state_priority, log; mm = get_mm(state),
+        has_known_variables = !isempty(known_variable_incidence(state)))
 end
 
 struct DummyDerivativeSummary
@@ -287,7 +288,7 @@ function dummy_derivative_graph!(
         structure::SystemStructure, var_eq_matching, jac = nothing,
         state_priority = nothing, ::Val{log} = Val(false);
         tearing_alg::TearingAlgorithm = DummyDerivativeTearing(),
-        mm = nothing, kwargs...) where {log}
+        mm = nothing, has_known_variables::Bool = false, kwargs...) where {log}
     (; eq_to_diff, var_to_diff, graph) = structure
     diff_to_eq = invview(eq_to_diff)
     diff_to_var = invview(var_to_diff)
@@ -452,7 +453,13 @@ function dummy_derivative_graph!(
 
     if (n_diff_eqs = count(!isnothing, diff_to_eq)) !=
        (n_dummys = length(dummy_derivatives))
-        @warn "The number of dummy derivatives ($n_dummys) does not match the number of differentiated equations ($n_diff_eqs)."
+        msg = "The number of dummy derivatives ($n_dummys) does not match the number of differentiated equations ($n_diff_eqs)."
+        # With known quantities that are not variables (e.g. inputs whose derivatives are
+        # variables), a mismatch indicates equations that constrain the known quantities
+        # themselves, e.g. an input, rather than their derivatives.
+        has_known_variables && throw(InvalidSystemException(msg * " The equations \
+            constrain the values of inputs, which are known, not only their derivatives."))
+        @warn msg
     end
 
     tearing_result, extra = if tearing_alg isa DummyDerivativeTearing

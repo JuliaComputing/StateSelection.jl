@@ -71,6 +71,98 @@ end
 
 StateSelection.get_mm(ts::TearingState) = ts.mm
 
+"""
+    $TYPEDSIGNATURES
+
+Whether `v` is a derivative, of any order, of one of the `inputs`.
+"""
+function is_input_derivative(v::SymbolicT, inputs)
+    found = false
+    @match v begin
+        BSImpl.Term(; f, args) && if f isa Differential end => begin
+            arg = args[1]
+            found = arg in inputs || is_input_derivative(arg, inputs)
+        end
+        _ => nothing
+    end
+    return found
+end
+
+"""
+    $TYPEDSIGNATURES
+
+The derivatives of the inputs of `ts.sys` that occur in `ex`.
+"""
+function input_derivatives(ts::TearingState, ex::SymbolicT)
+    inputs = MTKBase.get_inputs(ts.sys)
+    result = SymbolicT[]
+    isempty(inputs) && return result
+    vs = Set{SymbolicT}()
+    SU.search_variables!(vs, ex; is_atomic = MTKBase.OperatorIsAtomic{Differential}())
+    for v in vs
+        is_input_derivative(v, inputs) && push!(result, v)
+    end
+    return result
+end
+
+function StateSelection.known_derivative_variables(ts::TearingState)
+    result = BitSet()
+    inputs = MTKBase.get_inputs(ts.sys)
+    isempty(inputs) && return result
+    for (i, v) in enumerate(ts.fullvars)
+        is_input_derivative(v, inputs) && push!(result, i)
+    end
+    return result
+end
+
+function StateSelection.known_variable_incidence(ts::TearingState)
+    result = Tuple{Vector{Int}, Union{Nothing, Int}}[]
+    inputs = MTKBase.get_inputs(ts.sys)
+    isempty(inputs) && return result
+    iv = MTKBase.get_iv(ts.sys)
+    iv === nothing && return result
+    input_eqs = Dict{SymbolicT, Vector{Int}}()
+    vs = Set{SymbolicT}()
+    for (i, eq) in enumerate(equations(ts))
+        empty!(vs)
+        SU.search_variables!(vs, eq; is_atomic = MTKBase.OperatorIsAtomic{SU.Operator}())
+        for v in vs
+            v in inputs && push!(get!(Vector{Int}, input_eqs, v), i)
+        end
+    end
+    for (u, eqs) in input_eqs
+        push!(result, (eqs, findfirst(isequal(Differential(iv)(u)), ts.fullvars)))
+    end
+    return result
+end
+
+"""
+    $TYPEDSIGNATURES
+
+The index of the variable `v`, a derivative of an input, in `ts.fullvars`. A variable is
+added to the structure if `v` is not one of its variables. The added variable is not the
+derivative of another variable of the structure, since the inputs are not variables of it.
+"""
+function input_derivative_variable!(ts::TearingState, v::SymbolicT)
+    idx = findfirst(isequal(v), ts.fullvars)
+    idx === nothing || return idx
+    s = ts.structure
+    idx = add_vertex!(s.graph, DST)
+    @assert add_vertex!(s.var_to_diff) == idx
+    s.solvable_graph === nothing || @assert add_vertex!(s.solvable_graph, DST) == idx
+    push!(ts.fullvars, v)
+    push!(s.state_priorities, 0)
+    push!(s.canonical_ranks, isempty(s.canonical_ranks) ? 0 : maximum(s.canonical_ranks) + 1)
+    push!(s.var_types, VARIABLE)
+    push!(ts.always_present, false)
+    mm = ts.mm
+    if mm !== nothing
+        @set! mm.ncols += 1
+        ts.mm = mm
+    end
+    return idx
+end
+
 function StateSelection.eq_derivative!(ts::TearingState, ieq::Int; kwargs...)
     s = ts.structure
 
@@ -117,6 +209,11 @@ function StateSelection.eq_derivative!(ts::TearingState, ieq::Int; kwargs...)
     for var in 𝑠neighbors(s.graph, ieq)
         add_edge!(s.graph, eq_diff, var)
         add_edge!(s.graph, eq_diff, s.var_to_diff[var])
+    end
+    # The inputs are parameters of the structure, but their derivatives are not known: a
+    # derivative of an input in the differentiated equation is a variable of the system.
+    for v in input_derivatives(ts, eq.rhs)
+        add_edge!(s.graph, eq_diff, input_derivative_variable!(ts, v))
     end
 
     # `symbolically_rm_singular = false` because a lot of the removed

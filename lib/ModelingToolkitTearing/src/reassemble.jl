@@ -34,6 +34,34 @@ function substitute_derivatives_algevars!(
     (; solvable_graph, var_to_diff, eq_to_diff, graph) = structure
     diff_to_var = invview(var_to_diff)
 
+    # The derivatives of inputs are algebraic variables, since the inputs are not variables
+    # of the structure. They are named like dummy derivatives.
+    inputs = MTKBase.get_inputs(sys)
+    if !isempty(inputs) && iv !== nothing
+        for var in 1:length(fullvars)
+            diff_to_var[var] === nothing || continue
+            dd = fullvars[var]
+            is_input_derivative(dd, inputs) || continue
+            v_t = MTKBase.diff2term_with_unit(dd, iv)
+            dummy_sub[dd] = v_t
+            for eq in 𝑑neighbors(graph, var)
+                neweqs[eq] = substitute(neweqs[eq], dd => v_t)
+            end
+            fullvars[var] = v_t
+            dx = var
+            x_t = v_t
+            while (ddx = var_to_diff[dx]) !== nothing
+                dx_t = D(x_t)
+                for eq in 𝑑neighbors(graph, ddx)
+                    neweqs[eq] = substitute(neweqs[eq], fullvars[ddx] => dx_t)
+                end
+                fullvars[ddx] = dx_t
+                dx = ddx
+                x_t = dx_t
+            end
+        end
+    end
+
     for var in 1:length(fullvars)
         dv = var_to_diff[var]
         dv === nothing && continue
