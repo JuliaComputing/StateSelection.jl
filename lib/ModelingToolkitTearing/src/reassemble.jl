@@ -34,6 +34,91 @@ function substitute_derivatives_algevars!(
     (; solvable_graph, var_to_diff, eq_to_diff, graph) = structure
     diff_to_var = invview(var_to_diff)
 
+    # The derivatives of inputs are algebraic variables, since the inputs are not variables
+    # of the structure. They are named like dummy derivatives. The substitution applies to
+    # all equations, since rows of the integer-linear subsystem may have been combined, and
+    # to the observed equations through `dummy_sub`.
+    inputs = MTKBase.get_inputs(sys)
+    if !isempty(inputs) && iv !== nothing
+        input_rules = Dict{SymbolicT, SymbolicT}()
+        # The generated names must differ from the names of the variables, parameters
+        # (among them the inputs) and observed variables of the system. The elements of an
+        # array share one name.
+        taken = Set{Symbol}()
+        function add_name!(v)
+            # Derivatives are named by `diff2term` below; other operators have no name
+            SU.iscall(v) && SU.operation(v) isa SU.Operator && return
+            push!(taken, MTKBase.getname(v))
+        end
+        foreach(add_name!, fullvars)
+        foreach(add_name!, MTKBase.parameters(sys))
+        for eq in Iterators.flatten((observed(sys), ts.additional_observed))
+            add_name!(eq.lhs)
+        end
+        # The names of the dummy derivatives that are generated below
+        dummy_name(v) = MTKBase.getname(MTKBase.diff2term_with_unit(v, iv))
+        for v in fullvars
+            SU.iscall(v) && SU.operation(v) isa Differential || continue
+            is_input_derivative(v, inputs) || push!(taken, dummy_name(v))
+        end
+        # Whether `x_t` renamed to `n` and the names of its derivatives up to `order` are free
+        function isfree(x_t, n, order)
+            n in taken && return false
+            y = n == MTKBase.getname(x_t) ? x_t : Symbolics.rename(x_t, n)
+            for _ in 1:order
+                y = MTKBase.diff2term_with_unit(D(y), iv)
+                MTKBase.getname(y) in taken && return false
+            end
+            return true
+        end
+        chosen = Dict{Symbol, Symbol}()
+        for var in 1:length(fullvars)
+            diff_to_var[var] === nothing || continue
+            dd = fullvars[var]
+            is_input_derivative(dd, inputs) || continue
+            x_t = MTKBase.diff2term_with_unit(dd, iv)
+            name = MTKBase.getname(x_t)
+            order = 0
+            dx = var
+            while (dx = var_to_diff[dx]) !== nothing
+                order += 1
+            end
+            newname = get!(chosen, name) do
+                _can_rename(x_t) || return name
+                n = name
+                while !isfree(x_t, n, order)
+                    n = Symbol(:_, n)
+                end
+                push!(taken, n)
+                n
+            end
+            newname == name || (x_t = Symbolics.rename(x_t, newname))
+            input_rules[dd] = x_t
+            # The derivative of an element of an array-valued input is an element of the
+            # renamed array, which also replaces the derivative of the whole array.
+            u = only(SU.arguments(dd))
+            if SU.iscall(u) && SU.operation(u) === getindex && SU.iscall(x_t) &&
+               SU.operation(x_t) === getindex
+                input_rules[SU.operation(dd)(SU.arguments(u)[1])] = SU.arguments(x_t)[1]
+            end
+            fullvars[var] = x_t
+            dx = var
+            while (ddx = var_to_diff[dx]) !== nothing
+                dx_t = D(x_t)
+                input_rules[fullvars[ddx]] = dx_t
+                fullvars[ddx] = dx_t
+                dx = ddx
+                x_t = dx_t
+            end
+        end
+        if !isempty(input_rules)
+            merge!(dummy_sub, input_rules)
+            for i in eachindex(neweqs)
+                neweqs[i] = substitute(neweqs[i], input_rules)
+            end
+        end
+    end
+
     for var in 1:length(fullvars)
         dv = var_to_diff[var]
         dv === nothing && continue
@@ -406,7 +491,8 @@ function generate_system_equations!(state::TearingState, neweqs::Vector{Equation
         var_sccs::Vector{Vector{Int}}, extra_eqs_vars::NTuple{2, Vector{Int}},
         iv::Union{SymbolicT, Nothing}, D::Union{Differential, Shift, Nothing};
         simplify::Bool = false, inline_linear_sccs = false, analytical_linear_scc_limit = 2,
-        allow_symbolic::Bool = false, allow_parameter::Bool = true)
+        cramer_linear_sccs::Bool = false, allow_symbolic::Bool = false,
+        allow_parameter::Bool = true)
     (; fullvars, sys, structure) = state
     (; solvable_graph, var_to_diff, eq_to_diff, graph) = structure
     eq_var_matching = invview(var_eq_matching)
@@ -490,7 +576,7 @@ function generate_system_equations!(state::TearingState, neweqs::Vector{Equation
         # algebraic variables.
         linsol_result = nothing
         if !is_disc && inline_linear_sccs
-            linsol_result = get_linear_scc_linsol(state, escc, vscc, neweqs, var_eq_matching, full_var_eq_matching, total_sub, analytical_linear_scc_limit, simplify)
+            linsol_result = get_linear_scc_linsol(state, escc, vscc, neweqs, var_eq_matching, full_var_eq_matching, total_sub, analytical_linear_scc_limit, simplify; cramer = cramer_linear_sccs, allow_symbolic, allow_parameter)
         end
         if linsol_result isa Tuple{SymbolicT, BitVector, BitVector}
             linsol, eqs_mask, vars_mask = linsol_result
@@ -853,6 +939,44 @@ const InlineLinsolveCachesT = Dict{Tuple{DataType, Dims{2}}, Any}
 """
     $TYPEDSIGNATURES
 
+The solution of `A x = b` for a matrix `A` of dimension 2 by Cramer's rule, or `nothing`
+if the determinant of `A` is zero for all values of its variables.
+"""
+function _cramer_solve(A::Matrix{Num}, b::AbstractVector)
+    a11, a21, a12, a22 = A[1, 1], A[2, 1], A[1, 2], A[2, 2]
+    b1, b2 = Symbolics.wrap(b[1]), Symbolics.wrap(b[2])
+    d = a11 * a22 - a12 * a21
+    _is_identically_zero(Symbolics.unwrap(d)) && return nothing
+    return SymbolicT[Symbolics.unwrap((b1 * a22 - a12 * b2) / d),
+        Symbolics.unwrap((a11 * b2 - b1 * a21) / d)]
+end
+
+"""
+    $TYPEDSIGNATURES
+
+Whether the expression `ex` is zero for all values of its variables. A nonzero value at
+fixed values of the variables proves that it is not; otherwise `ex` is expanded.
+"""
+function _is_identically_zero(ex)
+    SU._iszero(ex) && return true
+    vars = Symbolics.get_variables(ex)
+    vals = Dict{SymbolicT, Float64}(v => 0.6180339887498949 + 0.1i for (i, v) in enumerate(vars))
+    val = try
+        SU.unwrap_const(Symbolics.unwrap(Symbolics.substitute(ex, vals)))
+    catch
+        nothing
+    end
+    val isa Number && isfinite(val) && !iszero(val) && return false
+    return SU._iszero(Symbolics.unwrap(Symbolics.expand(ex)))
+end
+
+# Whether `Symbolics.rename` applies to `x`, a variable, a called variable or an element.
+_can_rename(x) = SU.issym(x) || SU.iscall(x) && (SU.operation(x) === getindex ?
+    _can_rename(SU.arguments(x)[1]) : SU.issym(SU.operation(x)))
+
+"""
+    $TYPEDSIGNATURES
+
 If the SCC identified by `alg_eqs` and `alg_vars` warrants a linear solve, return a 3-tuple:
 
 - The expression denoting the solution of the linear system. The linear system
@@ -869,7 +993,7 @@ function get_linear_scc_linsol(state::TearingState, alg_eqs::Vector{Int},
                                total_sub::MTKBase.ExpandDerivativeDict{SymbolicT, Dict{SymbolicT, SymbolicT}},
                                analytical_linear_scc_limit::Int,
                                simplify::Bool; allow_symbolic::Bool = false,
-                               allow_parameter::Bool = true)
+                               allow_parameter::Bool = true, cramer::Bool = false)
     (; fullvars, sys, structure) = state
     (; graph, solvable_graph, var_to_diff) = structure
     diff_to_var = invview(var_to_diff)
@@ -961,9 +1085,18 @@ function get_linear_scc_linsol(state::TearingState, alg_eqs::Vector{Int},
     N = length(b)
     A = collect(A)::Matrix{Num}
 
-    if N == 1 || N <= analytical_linear_scc_limit && _check_allow_symbolic_parameter(
-            state, A, allow_symbolic, allow_parameter
-        )
+    closed_form = N == 1 || N <= analytical_linear_scc_limit && _check_allow_symbolic_parameter(
+        state, A, allow_symbolic, allow_parameter
+    )
+    # The only divisor of the solution by Cramer's rule is the determinant, which is zero
+    # only where the linear system is singular, so it requires no condition on the
+    # coefficients. The divisors of the LU factorization are pivots chosen symbolically,
+    # which can be zero where the linear system is nonsingular.
+    if cramer && N == 2 && N <= analytical_linear_scc_limit
+        x = _cramer_solve(A, b)
+        x === nothing || return (BSImpl.Const{VartypeT}(x), eqs_mask, vars_mask)
+    end
+    if closed_form
         lu = try
             Symbolics.sym_lu(A)
         catch err
@@ -1525,9 +1658,17 @@ function update_simplified_system!(
     if StateSelection.is_only_discrete(structure)
         additional_observed = map(Base.Fix2(backshift_expr, iv), additional_observed)
     end
+    # A higher derivative of an input is substituted by the derivative of the variable
+    # of the lower derivative (see `substitute_derivatives_algevars!`), which is then
+    # substituted by its own variable, so the substitution is repeated.
+    obs_subber = if isempty(MTKBase.get_inputs(sys))
+        Base.Fix2(substitute, obs_sub)
+    else
+        ex -> Symbolics.fixpoint_sub(ex, obs_sub)
+    end
     # TODO: compute the dependency correctly so that we don't have to do this
-    obs = [substitute(observed(sys), obs_sub); solved_eqs;
-           substitute(additional_observed, obs_sub)]
+    obs = [map(obs_subber, observed(sys)); solved_eqs;
+           map(obs_subber, additional_observed)]
 
     filterer = let diff_to_var = diff_to_var, ispresent = ispresent, fullvars = fullvars,
         solved_vars = solved_vars
@@ -1643,6 +1784,18 @@ $TYPEDFIELDS
     equations which is solved symbolically rather than using `LinearSolve.jl`.
     """
     analytical_linear_scc_limit::Int = 2
+    """
+    If `inline_linear_sccs == true` and `analytical_linear_scc_limit >= 2`, whether a system
+    of linear equations of dimension 2 is solved by Cramer's rule, also when its
+    coefficients do not satisfy the conditions of the keyword arguments `allow_symbolic`
+    and `allow_parameter`. The only divisor of this solution is the determinant, which is
+    zero only where the linear system is singular, whereas the symbolic LU factorization
+    divides by pivots that can be zero where the linear system is nonsingular. Cramer's
+    rule is forward stable for dimension 2; the determinant can overflow or underflow for
+    coefficients of extreme magnitude, and products of integer coefficients overflow as in
+    the symbolic LU factorization.
+    """
+    cramer_linear_sccs::Bool = false
 end
 
 function (alg::DefaultReassembleAlgorithm)(state::TearingState,
@@ -1651,7 +1804,8 @@ function (alg::DefaultReassembleAlgorithm)(state::TearingState,
                                            fully_determined::Bool = true,
                                            allow_symbolic::Bool = false,
                                            allow_parameter::Bool = true, kw...)
-    (; simplify, array_hack, inline_linear_sccs, analytical_linear_scc_limit) = alg
+    (; simplify, array_hack, inline_linear_sccs, analytical_linear_scc_limit,
+        cramer_linear_sccs) = alg
     (; var_eq_matching, full_var_eq_matching, var_sccs) = tearing_result
 
     extra_eqs_vars = get_extra_eqs_vars(
@@ -1700,7 +1854,7 @@ function (alg::DefaultReassembleAlgorithm)(state::TearingState,
         inline_blocks = generate_system_equations!(
             state, neweqs, var_eq_matching, full_var_eq_matching,
             var_sccs, extra_eqs_vars, iv, D; simplify, inline_linear_sccs,
-            analytical_linear_scc_limit, allow_symbolic, allow_parameter)
+            analytical_linear_scc_limit, cramer_linear_sccs, allow_symbolic, allow_parameter)
         state = reorder_vars!(
             state, var_eq_matching, var_sccs, eq_ordering, var_ordering, nelim_eq, nelim_var)
         # var_eq_matching and full_var_eq_matching are now invalidated
@@ -1717,7 +1871,7 @@ function (alg::DefaultReassembleAlgorithm)(state::TearingState,
             inline_blocks = generate_system_equations!(
                 state, neweqs, var_eq_matching, full_var_eq_matching,
                 var_sccs, extra_eqs_vars, iv, D; simplify, inline_linear_sccs,
-                analytical_linear_scc_limit)
+                analytical_linear_scc_limit, cramer_linear_sccs)
         state = reorder_vars!(
             state, var_eq_matching, var_sccs, eq_ordering, var_ordering, nelim_eq, nelim_var)
         # var_eq_matching and full_var_eq_matching are now invalidated

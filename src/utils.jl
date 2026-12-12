@@ -88,9 +88,27 @@ function singular_check(state::TransformationState)
     # details, check the equation (15) of the original paper.
     extended_graph = (@set graph.fadjlist = Vector{Int}[graph.fadjlist;
                                                         map(collect, edges(var_to_diff))])
+    nvars = ndsts(graph)
+    # A known quantity that is not a variable of the structure, e.g. an input, enters the
+    # criterion like a state variable: as a variable of the equations that contain it, and
+    # with the equation that relates it to its derivative, which determines it as known.
+    known = known_variable_incidence(state)
+    if !isempty(known)
+        nsrc = nsrcs(extended_graph)
+        g = BipartiteGraph(nsrc + length(known), nvars + length(known))
+        for (eq, vs) in enumerate(extended_graph.fadjlist), v in vs
+            add_edge!(g, eq, v)
+        end
+        for (i, (eqs, dvar)) in enumerate(known)
+            kvar = nvars + i
+            foreach(eq -> add_edge!(g, eq, kvar), eqs)
+            add_edge!(g, nsrc + i, kvar)
+            dvar === nothing || add_edge!(g, nsrc + i, dvar)
+        end
+        extended_graph = g
+    end
     extended_var_eq_matching = maximal_matching(extended_graph)
 
-    nvars = ndsts(graph)
     unassigned_var = eltype(get_fullvars(state))[]
     for (vj, eq) in enumerate(extended_var_eq_matching)
         vj > nvars && break
@@ -130,7 +148,12 @@ function check_consistency(state::TransformationState, orig_inputs; nothrow = fa
         is_unused_var(state, v) && continue
         n_highest_vars += 1
     end
-    is_balanced = n_highest_vars == neqs
+    # Index reduction may introduce a derivative of each known quantity that is not a
+    # variable of the structure, e.g. an input, as a variable, together with the
+    # differentiated equation that contains it. Which derivatives are introduced is only
+    # known after index reduction, which checks that they are determined.
+    n_known = length(known_variable_incidence(state))
+    is_balanced = n_highest_vars <= neqs <= n_highest_vars + n_known
 
     if neqs > 0 && !is_balanced
         nothrow && return false

@@ -1025,3 +1025,161 @@ no_residual_value(m::NoResidualMode) = Float64(Int(m))
         @test_throws MTKTearing.NoResidualEquationError mtkcompile(sys)
     end
 end
+
+@testset "Derivatives of inputs are unknowns of index reduction" begin
+    # The value of an input is known; a derivative of an input that index reduction
+    # introduces is an unknown, determined by the equations.
+
+    # One joint with inertia J and the output r = L sin(phi) with commanded acceleration
+    # acmd; the angle phi and the velocity w are measured (inputs). The torque is the
+    # feedback-linearizing control law
+    # tau = J * (acmd + L sin(phi) w^2) / (L cos(phi)).
+    @parameters J = 2.0 L = 0.5
+    @variables phi(t) w(t) alpha(t) tau(t) r(t) rv(t) acmd(t)
+    eqs = [D(phi) ~ w, D(w) ~ alpha, J * alpha ~ tau, r ~ L * sin(phi), D(r) ~ rv,
+        D(rv) ~ acmd]
+    @named sys = System(eqs, t)
+    ssys = mtkcompile(sys; inputs = [phi, w, acmd], outputs = [tau])
+    @test isempty(unknowns(ssys))
+    f = ModelingToolkit.build_explicit_observed_function(
+        ssys, [tau]; inputs = [phi, w, acmd])
+    p = ModelingToolkit.MTKParameters(ssys, Dict(phi => 0.3, w => 0.7, acmd => 1.1))
+    @test only(f(Float64[], [0.3, 0.7, 1.1], p, 0.0)) ≈
+          2.0 * (1.1 + 0.5sin(0.3) * 0.7^2) / (0.5cos(0.3))
+
+    # An unused acceleration variable: `D(w) ~ alpha` with `alpha` in no other equation
+    @variables beta(t)
+    eqs = [D(phi) ~ w, D(w) ~ beta, r ~ L * sin(phi), D(r) ~ rv, D(rv) ~ acmd,
+        J * D(D(phi)) ~ tau]
+    @named sys = System(eqs, t)
+    ssys = mtkcompile(sys; inputs = [phi, w, acmd], outputs = [tau])
+    @test isempty(unknowns(ssys))
+
+    # Index reduction requires the derivative of `u`, which no equation determines
+    @variables x(t) y(t) u(t)
+    @named sys = System([D(x) ~ -x + y, x ~ u], t)
+    @test_throws StateSelection.InvalidSystemException mtkcompile(
+        sys; inputs = [u], outputs = [y])
+
+    # The equations constrain the value of the input `u`, not only its derivatives
+    @named sys = System([D(x) ~ -x, x ~ u, x ~ 2u], t)
+    @test_throws StateSelection.ExtraEquationsSystemException mtkcompile(sys; inputs = [u])
+
+    # The equations constrain the derivative of the input: D(u) = -2u
+    @named sys = System([D(x) ~ -x + y, x ~ u, x ~ 2u + y], t)
+    ssys = mtkcompile(sys; inputs = [u], outputs = [y])
+    @test isempty(unknowns(ssys))
+
+    # Inputs whose derivatives are not needed are unaffected
+    @variables v(t)
+    @named sys = System([D(x) ~ v, D(v) ~ acmd], t)
+    ssys = mtkcompile(sys; inputs = [acmd])
+    @test issetequal(unknowns(ssys), [x, v])
+
+    # The measured angle q and velocity qd are inputs equal to the joint variables. The
+    # dummy derivative of `D(q) ~ D(phi)`, obtained from `phi ~ q`, is `D(phi)`, a lower
+    # order derivative than those of the other differentiated equations. `allow_symbolic`
+    # permits the division by `L cos(phi)`, which depends on the variable `phi`.
+    @variables q(t) qd(t)
+    eqs = [D(phi) ~ w, D(w) ~ alpha, J * alpha ~ tau, r ~ L * sin(phi), D(r) ~ rv,
+        D(rv) ~ acmd, phi ~ q, w ~ qd]
+    @named sys = System(eqs, t)
+    ssys = mtkcompile(sys; inputs = [q, qd, acmd], outputs = [tau], allow_symbolic = true)
+    @test isempty(unknowns(ssys))
+    f = ModelingToolkit.build_explicit_observed_function(
+        ssys, [tau, phi, w]; inputs = [q, qd, acmd])
+    p = ModelingToolkit.MTKParameters(ssys, Dict(q => 0.3, qd => 0.7, acmd => 1.1))
+    @test f(Float64[], [0.3, 0.7, 1.1], p, 0.0) ≈
+          [2.0 * (1.1 + 0.5sin(0.3) * 0.7^2) / (0.5cos(0.3)), 0.3, 0.7]
+
+    # A chain of variables equal to the input
+    @variables phi2(t)
+    eqs = [D(phi) ~ w, D(w) ~ alpha, r ~ L * sin(phi2), D(r) ~ rv, D(rv) ~ acmd,
+        J * D(D(phi)) ~ tau, phi2 ~ phi, phi ~ q, w ~ qd]
+    @named sys = System(eqs, t)
+    ssys = mtkcompile(sys; inputs = [q, qd, acmd], outputs = [tau], allow_symbolic = true)
+    @test isempty(unknowns(ssys))
+
+    # The second derivative of an input in an observed equation and in an equation
+    @variables a(t) y(t)
+    @named sys = System([D(u) ~ t, a ~ D(D(u))], t, [u, a], []; observed = [y ~ D(D(u))])
+    ssys = mtkcompile(sys; inputs = [u])
+    f = ModelingToolkit.build_explicit_observed_function(ssys, [a, y]; inputs = [u])
+    p = ModelingToolkit.MTKParameters(ssys, Dict(u => 2.0))
+    @test f(Float64[], [2.0], p, 3.0) ≈ [1.0, 1.0]
+
+    # A derivative of an input that is an input itself is not an unknown
+    @variables z(t)
+    @named sys = System([x ~ u^2, D(x) ~ y, z ~ D(u)], t)
+    ssys = mtkcompile(sys; inputs = [u, D(u)], outputs = [y])
+    @test isempty(unknowns(ssys))
+    f = ModelingToolkit.build_explicit_observed_function(ssys, [y]; inputs = [u, D(u)])
+    p = ModelingToolkit.MTKParameters(ssys, Dict(u => 3.0, D(u) => 0.5))
+    @test only(f(Float64[], [3.0, 0.5], p, 0.0)) ≈ 3.0
+
+    # The derivative of an array-valued input occurs as a whole
+    squared_norm(a) = sum(abs2, a)
+    @register_symbolic squared_norm(a::AbstractVector)
+    @variables ua(t)[1:2] ya(t)
+    @named sys = System([D(ua) ~ 2ua, ya ~ squared_norm(D(ua))], t)
+    ssys = mtkcompile(sys; inputs = [ua])
+    f = ModelingToolkit.build_explicit_observed_function(ssys, [ya]; inputs = [ua])
+    p = ModelingToolkit.MTKParameters(ssys, Dict(ua => [3.0, 4.0]))
+    @test only(f(Float64[], [[3.0, 4.0]], p, 0.0)) ≈ 100.0
+
+    # The second derivative of an array-valued input whose first derivative is an input
+    @variables qa(t)[1:2] za(t)
+    @named sys = System([D(D(qa)) ~ 3qa, za ~ squared_norm(D(qa))], t)
+    ssys = mtkcompile(sys; inputs = Any[qa, D(qa)])
+    f = ModelingToolkit.build_explicit_observed_function(ssys, [za]; inputs = Any[qa, D(qa)])
+    p = ModelingToolkit.MTKParameters(ssys, Dict(qa => [1.0, 3.0], D(qa) => [0.0, 4.0]))
+    @test only(f(Float64[], [[1.0, 3.0], [0.0, 4.0]], p, 0.0)) ≈ 16.0
+
+    # The generated name of a derivative of an input differs from the declared `uˍt`
+    @variables uˍt(t) b(t)
+    @named sys = System([D(u) ~ a, uˍt ~ b, z ~ uˍt + D(u)], t)
+    ssys = mtkcompile(sys; inputs = [u, a, b], outputs = [z])
+    f = ModelingToolkit.build_explicit_observed_function(ssys, [z]; inputs = [u, a, b])
+    p = ModelingToolkit.MTKParameters(ssys, Dict(u => 2.0, a => 3.0, b => 4.0))
+    @test only(f(Float64[], [2.0, 3.0, 4.0], p, 0.0)) ≈ 7.0
+
+    # Only the derivative of `u` is an input; `u` is not determined, as without inputs
+    @named sys = System([D(x) ~ D(u)], t)
+    ssys = mtkcompile(sys; inputs = [D(u)])
+    @test isequal(unknowns(ssys), [x])
+
+    # All differentiated equations of the highest level are deferred: `D(D(x)) ~ 1` and
+    # `x ~ u` determine `D(D(u))`, and `D(u)` is a state variable.
+    @variables v(t)
+    for eqs in ([x ~ u, D(D(x)) ~ 1], [x ~ u, D(x) ~ v, D(v) ~ 1])
+        @named sys = System(eqs, t)
+        ssys = mtkcompile(sys; inputs = [u])
+        @test length(unknowns(ssys)) == 1
+    end
+end
+
+@testset "Linear systems of dimension 2 solved by Cramer's rule" begin
+    # The coefficients depend on the state variable `s`. The determinant
+    # sin(s)^2 - (cos(s) + 2)^2 is nonzero, but the first diagonal element, the pivot of an
+    # LU factorization without row exchanges, is zero at s = 0.
+    @variables s(t) x(t) y(t)
+    eqs = [D(s) ~ 1, sin(s) * x + (cos(s) + 2) * y ~ 1, (cos(s) + 2) * x + sin(s) * y ~ 2]
+    @named sys = System(eqs, t)
+    # Without `cramer_linear_sccs`, the coefficients that depend on `s` exclude the
+    # closed-form solution.
+    alg = MTKTearing.DefaultReassembleAlgorithm(;
+        inline_linear_sccs = true, analytical_linear_scc_limit = 2)
+    @test occursin("safe_ldiv", string(observed(mtkcompile(sys; reassemble_alg = alg))))
+    alg = MTKTearing.DefaultReassembleAlgorithm(;
+        inline_linear_sccs = true, analytical_linear_scc_limit = 2, cramer_linear_sccs = true)
+    ssys = mtkcompile(sys; reassemble_alg = alg)
+    @test length(unknowns(ssys)) == 1
+    @test !occursin("safe_ldiv", string(observed(ssys)))
+    f = ModelingToolkit.build_explicit_observed_function(ssys, [x, y])
+    p = ModelingToolkit.MTKParameters(ssys, Dict())
+    @test f([0.0], p, 0.0) ≈ [2 / 3, 1 / 3]
+    sv = 0.7
+    A = [sin(sv) cos(sv)+2; cos(sv)+2 sin(sv)]
+    @test f([sv], p, 0.0) ≈ A \ [1.0, 2.0]
+
+end

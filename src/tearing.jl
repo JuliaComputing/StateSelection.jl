@@ -55,6 +55,7 @@ function trivial_tearing!(ts::TransformationState, mm::Union{SparseMatrixCLIL, N
     var_to_diff = ts.structure.var_to_diff
     graph = ts.structure.graph
     candidates = collect(possibly_explicit_equations(ts))
+    known_derivatives = known_derivative_variables(ts)
     # TODO: Use DiCMOBiGraph here and topsort the equations. It'll remove the `while true`.
     while true
         # track whether we added an equation to the trivial list this iteration
@@ -72,6 +73,7 @@ function trivial_tearing!(ts::TransformationState, mm::Union{SparseMatrixCLIL, N
             # don't tear differential/shift equations (or differentiated/shifted variables)
             var_to_diff[vari] === nothing || continue
             invview(var_to_diff)[vari] === nothing || continue
+            vari in known_derivatives && continue
             # get the equations that the candidate matched variable is present in, except
             # those equations which have already been torn as observed
             eqidxs = setdiff(𝑑neighbors(graph, vari), trivial_idxs)
