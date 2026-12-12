@@ -1075,4 +1075,55 @@ end
     @named sys = System([D(x) ~ v, D(v) ~ acmd], t)
     ssys = mtkcompile(sys; inputs = [acmd])
     @test issetequal(unknowns(ssys), [x, v])
+
+    # The measured angle q and velocity qd are inputs equal to the joint variables. The
+    # dummy derivative of `D(q) ~ D(phi)`, obtained from `phi ~ q`, is `D(phi)`, a lower
+    # order derivative than those of the other differentiated equations. `allow_symbolic`
+    # permits the division by `L cos(phi)`, which depends on the variable `phi`.
+    @variables q(t) qd(t)
+    eqs = [D(phi) ~ w, D(w) ~ alpha, J * alpha ~ tau, r ~ L * sin(phi), D(r) ~ rv,
+        D(rv) ~ acmd, phi ~ q, w ~ qd]
+    @named sys = System(eqs, t)
+    ssys = mtkcompile(sys; inputs = [q, qd, acmd], outputs = [tau], allow_symbolic = true)
+    @test isempty(unknowns(ssys))
+    f = ModelingToolkit.build_explicit_observed_function(
+        ssys, [tau, phi, w]; inputs = [q, qd, acmd])
+    p = ModelingToolkit.MTKParameters(ssys, Dict(q => 0.3, qd => 0.7, acmd => 1.1))
+    @test f(Float64[], [0.3, 0.7, 1.1], p, 0.0) ≈
+          [2.0 * (1.1 + 0.5sin(0.3) * 0.7^2) / (0.5cos(0.3)), 0.3, 0.7]
+
+    # A chain of variables equal to the input
+    @variables phi2(t)
+    eqs = [D(phi) ~ w, D(w) ~ alpha, r ~ L * sin(phi2), D(r) ~ rv, D(rv) ~ acmd,
+        J * D(D(phi)) ~ tau, phi2 ~ phi, phi ~ q, w ~ qd]
+    @named sys = System(eqs, t)
+    ssys = mtkcompile(sys; inputs = [q, qd, acmd], outputs = [tau], allow_symbolic = true)
+    @test isempty(unknowns(ssys))
+
+    # The second derivative of an input in an observed equation and in an equation
+    @variables a(t) y(t)
+    @named sys = System([D(u) ~ t, a ~ D(D(u))], t, [u, a], []; observed = [y ~ D(D(u))])
+    ssys = mtkcompile(sys; inputs = [u])
+    f = ModelingToolkit.build_explicit_observed_function(ssys, [a, y]; inputs = [u])
+    p = ModelingToolkit.MTKParameters(ssys, Dict(u => 2.0))
+    @test f(Float64[], [2.0], p, 3.0) ≈ [1.0, 1.0]
+
+    # A derivative of an input that is an input itself is not an unknown
+    @variables z(t)
+    @named sys = System([x ~ u^2, D(x) ~ y, z ~ D(u)], t)
+    ssys = mtkcompile(sys; inputs = [u, D(u)], outputs = [y])
+    @test isempty(unknowns(ssys))
+    f = ModelingToolkit.build_explicit_observed_function(ssys, [y]; inputs = [u, D(u)])
+    p = ModelingToolkit.MTKParameters(ssys, Dict(u => 3.0, D(u) => 0.5))
+    @test only(f(Float64[], [3.0, 0.5], p, 0.0)) ≈ 3.0
+
+    # The derivative of an array-valued input occurs as a whole
+    squared_norm(a) = sum(abs2, a)
+    @register_symbolic squared_norm(a::AbstractVector)
+    @variables ua(t)[1:2] ya(t)
+    @named sys = System([D(ua) ~ 2ua, ya ~ squared_norm(D(ua))], t)
+    ssys = mtkcompile(sys; inputs = [ua])
+    f = ModelingToolkit.build_explicit_observed_function(ssys, [ya]; inputs = [ua])
+    p = ModelingToolkit.MTKParameters(ssys, Dict(ua => [3.0, 4.0]))
+    @test only(f(Float64[], [[3.0, 4.0]], p, 0.0)) ≈ 100.0
 end

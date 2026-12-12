@@ -35,29 +35,39 @@ function substitute_derivatives_algevars!(
     diff_to_var = invview(var_to_diff)
 
     # The derivatives of inputs are algebraic variables, since the inputs are not variables
-    # of the structure. They are named like dummy derivatives.
+    # of the structure. They are named like dummy derivatives. The substitution applies to
+    # all equations, since rows of the integer-linear subsystem may have been combined, and
+    # to the observed equations through `dummy_sub`.
     inputs = MTKBase.get_inputs(sys)
     if !isempty(inputs) && iv !== nothing
+        input_rules = Dict{SymbolicT, SymbolicT}()
         for var in 1:length(fullvars)
             diff_to_var[var] === nothing || continue
             dd = fullvars[var]
             is_input_derivative(dd, inputs) || continue
-            v_t = MTKBase.diff2term_with_unit(dd, iv)
-            dummy_sub[dd] = v_t
-            for eq in 𝑑neighbors(graph, var)
-                neweqs[eq] = substitute(neweqs[eq], dd => v_t)
+            x_t = MTKBase.diff2term_with_unit(dd, iv)
+            input_rules[dd] = x_t
+            # The derivative of an element of an array-valued input is an element of the
+            # renamed array, which also replaces the derivative of the whole array.
+            u = only(SU.arguments(dd))
+            if SU.iscall(u) && SU.operation(u) === getindex && SU.iscall(x_t) &&
+               SU.operation(x_t) === getindex
+                input_rules[D(SU.arguments(u)[1])] = SU.arguments(x_t)[1]
             end
-            fullvars[var] = v_t
+            fullvars[var] = x_t
             dx = var
-            x_t = v_t
             while (ddx = var_to_diff[dx]) !== nothing
                 dx_t = D(x_t)
-                for eq in 𝑑neighbors(graph, ddx)
-                    neweqs[eq] = substitute(neweqs[eq], fullvars[ddx] => dx_t)
-                end
+                input_rules[fullvars[ddx]] = dx_t
                 fullvars[ddx] = dx_t
                 dx = ddx
                 x_t = dx_t
+            end
+        end
+        if !isempty(input_rules)
+            merge!(dummy_sub, input_rules)
+            for i in eachindex(neweqs)
+                neweqs[i] = substitute(neweqs[i], input_rules)
             end
         end
     end
@@ -1553,9 +1563,17 @@ function update_simplified_system!(
     if StateSelection.is_only_discrete(structure)
         additional_observed = map(Base.Fix2(backshift_expr, iv), additional_observed)
     end
+    # A higher derivative of an input is substituted by the derivative of the variable
+    # of the lower derivative (see `substitute_derivatives_algevars!`), which is then
+    # substituted by its own variable, so the substitution is repeated.
+    obs_subber = if isempty(MTKBase.get_inputs(sys))
+        Base.Fix2(substitute, obs_sub)
+    else
+        ex -> Symbolics.fixpoint_sub(ex, obs_sub)
+    end
     # TODO: compute the dependency correctly so that we don't have to do this
-    obs = [substitute(observed(sys), obs_sub); solved_eqs;
-           substitute(additional_observed, obs_sub)]
+    obs = [map(obs_subber, observed(sys)); solved_eqs;
+           map(obs_subber, additional_observed)]
 
     filterer = let diff_to_var = diff_to_var, ispresent = ispresent, fullvars = fullvars,
         solved_vars = solved_vars
