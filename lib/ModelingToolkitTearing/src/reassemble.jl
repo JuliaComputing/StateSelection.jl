@@ -444,7 +444,8 @@ function generate_system_equations!(state::TearingState, neweqs::Vector{Equation
         var_sccs::Vector{Vector{Int}}, extra_eqs_vars::NTuple{2, Vector{Int}},
         iv::Union{SymbolicT, Nothing}, D::Union{Differential, Shift, Nothing};
         simplify::Bool = false, inline_linear_sccs = false, analytical_linear_scc_limit = 2,
-        allow_symbolic::Bool = false, allow_parameter::Bool = true)
+        cramer_linear_sccs::Bool = false, allow_symbolic::Bool = false,
+        allow_parameter::Bool = true)
     (; fullvars, sys, structure) = state
     (; solvable_graph, var_to_diff, eq_to_diff, graph) = structure
     eq_var_matching = invview(var_eq_matching)
@@ -528,7 +529,7 @@ function generate_system_equations!(state::TearingState, neweqs::Vector{Equation
         # algebraic variables.
         linsol_result = nothing
         if !is_disc && inline_linear_sccs
-            linsol_result = get_linear_scc_linsol(state, escc, vscc, neweqs, var_eq_matching, full_var_eq_matching, total_sub, analytical_linear_scc_limit, simplify)
+            linsol_result = get_linear_scc_linsol(state, escc, vscc, neweqs, var_eq_matching, full_var_eq_matching, total_sub, analytical_linear_scc_limit, simplify; cramer = cramer_linear_sccs)
         end
         if linsol_result isa Tuple{SymbolicT, BitVector, BitVector}
             linsol, eqs_mask, vars_mask = linsol_result
@@ -891,6 +892,38 @@ const InlineLinsolveCachesT = Dict{Tuple{DataType, Dims{2}}, Any}
 """
     $TYPEDSIGNATURES
 
+The determinant of the square matrix `M` of dimension 2 or 3, by cofactor expansion.
+"""
+function _small_det(M::AbstractMatrix)
+    size(M, 1) == 2 && return M[1, 1] * M[2, 2] - M[1, 2] * M[2, 1]
+    return M[1, 1] * (M[2, 2] * M[3, 3] - M[2, 3] * M[3, 2]) -
+           M[1, 2] * (M[2, 1] * M[3, 3] - M[2, 3] * M[3, 1]) +
+           M[1, 3] * (M[2, 1] * M[3, 2] - M[2, 2] * M[3, 1])
+end
+
+"""
+    $TYPEDSIGNATURES
+
+The solution of `A x = b` for a matrix `A` of dimension 2 or 3 by Cramer's rule, or
+`nothing` if the determinant of `A` is zero symbolically.
+"""
+function _cramer_solve(A::Matrix{Num}, b::AbstractVector)
+    d = _small_det(A)
+    SU._iszero(Symbolics.unwrap(d)) && return nothing
+    x = Vector{SymbolicT}(undef, length(b))
+    for i in eachindex(b)
+        Ai = copy(A)
+        for j in eachindex(b)
+            Ai[j, i] = Symbolics.wrap(b[j])
+        end
+        x[i] = Symbolics.unwrap(_small_det(Ai) / d)
+    end
+    return x
+end
+
+"""
+    $TYPEDSIGNATURES
+
 If the SCC identified by `alg_eqs` and `alg_vars` warrants a linear solve, return a 3-tuple:
 
 - The expression denoting the solution of the linear system. The linear system
@@ -907,7 +940,7 @@ function get_linear_scc_linsol(state::TearingState, alg_eqs::Vector{Int},
                                total_sub::MTKBase.ExpandDerivativeDict{SymbolicT, Dict{SymbolicT, SymbolicT}},
                                analytical_linear_scc_limit::Int,
                                simplify::Bool; allow_symbolic::Bool = false,
-                               allow_parameter::Bool = true)
+                               allow_parameter::Bool = true, cramer::Bool = false)
     (; fullvars, sys, structure) = state
     (; graph, solvable_graph, var_to_diff) = structure
     diff_to_var = invview(var_to_diff)
@@ -999,9 +1032,18 @@ function get_linear_scc_linsol(state::TearingState, alg_eqs::Vector{Int},
     N = length(b)
     A = collect(A)::Matrix{Num}
 
-    if N == 1 || N <= analytical_linear_scc_limit && _check_allow_symbolic_parameter(
-            state, A, allow_symbolic, allow_parameter
-        )
+    closed_form = N == 1 || N <= analytical_linear_scc_limit && _check_allow_symbolic_parameter(
+        state, A, allow_symbolic, allow_parameter
+    )
+    # The only divisor of the solution by Cramer's rule is the determinant, which is zero
+    # only where the linear system is singular, so it requires no condition on the
+    # coefficients. The divisors of the LU factorization are pivots chosen symbolically,
+    # which can be zero where the linear system is nonsingular.
+    if cramer && 2 <= N <= min(3, analytical_linear_scc_limit)
+        x = _cramer_solve(A, b)
+        x === nothing || return (BSImpl.Const{VartypeT}(x), eqs_mask, vars_mask)
+    end
+    if closed_form
         lu = try
             Symbolics.sym_lu(A)
         catch err
@@ -1689,6 +1731,15 @@ $TYPEDFIELDS
     equations which is solved symbolically rather than using `LinearSolve.jl`.
     """
     analytical_linear_scc_limit::Int = 2
+    """
+    If `inline_linear_sccs == true`, whether a system of linear equations of dimension 2
+    or 3, up to `analytical_linear_scc_limit`, is solved by Cramer's rule, also when its
+    coefficients do not satisfy the conditions of the keyword arguments `allow_symbolic`
+    and `allow_parameter`. The only divisor of this solution is the determinant, which is
+    zero only where the linear system is singular, whereas the symbolic LU factorization
+    divides by pivots that can be zero where the linear system is nonsingular.
+    """
+    cramer_linear_sccs::Bool = false
 end
 
 function (alg::DefaultReassembleAlgorithm)(state::TearingState,
@@ -1697,7 +1748,8 @@ function (alg::DefaultReassembleAlgorithm)(state::TearingState,
                                            fully_determined::Bool = true,
                                            allow_symbolic::Bool = false,
                                            allow_parameter::Bool = true, kw...)
-    (; simplify, array_hack, inline_linear_sccs, analytical_linear_scc_limit) = alg
+    (; simplify, array_hack, inline_linear_sccs, analytical_linear_scc_limit,
+        cramer_linear_sccs) = alg
     (; var_eq_matching, full_var_eq_matching, var_sccs) = tearing_result
 
     extra_eqs_vars = get_extra_eqs_vars(
@@ -1746,7 +1798,7 @@ function (alg::DefaultReassembleAlgorithm)(state::TearingState,
         inline_blocks = generate_system_equations!(
             state, neweqs, var_eq_matching, full_var_eq_matching,
             var_sccs, extra_eqs_vars, iv, D; simplify, inline_linear_sccs,
-            analytical_linear_scc_limit, allow_symbolic, allow_parameter)
+            analytical_linear_scc_limit, cramer_linear_sccs, allow_symbolic, allow_parameter)
         state = reorder_vars!(
             state, var_eq_matching, var_sccs, eq_ordering, var_ordering, nelim_eq, nelim_var)
         # var_eq_matching and full_var_eq_matching are now invalidated
@@ -1763,7 +1815,7 @@ function (alg::DefaultReassembleAlgorithm)(state::TearingState,
             inline_blocks = generate_system_equations!(
                 state, neweqs, var_eq_matching, full_var_eq_matching,
                 var_sccs, extra_eqs_vars, iv, D; simplify, inline_linear_sccs,
-                analytical_linear_scc_limit)
+                analytical_linear_scc_limit, cramer_linear_sccs)
         state = reorder_vars!(
             state, var_eq_matching, var_sccs, eq_ordering, var_ordering, nelim_eq, nelim_var)
         # var_eq_matching and full_var_eq_matching are now invalidated
