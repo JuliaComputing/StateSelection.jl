@@ -1127,3 +1127,28 @@ end
     p = ModelingToolkit.MTKParameters(ssys, Dict(ua => [3.0, 4.0]))
     @test only(f(Float64[], [[3.0, 4.0]], p, 0.0)) ≈ 100.0
 end
+
+@testset "Linear systems of dimension 2 solved by Cramer's rule" begin
+    # The coefficients depend on the state variable `s`. The determinant
+    # sin(s)^2 - (cos(s) + 2)^2 is nonzero, but the first diagonal element, the pivot of an
+    # LU factorization without row exchanges, is zero at s = 0.
+    @variables s(t) x(t) y(t)
+    eqs = [D(s) ~ 1, sin(s) * x + (cos(s) + 2) * y ~ 1, (cos(s) + 2) * x + sin(s) * y ~ 2]
+    @named sys = System(eqs, t)
+    # Without `cramer_linear_sccs`, the coefficients that depend on `s` exclude the
+    # closed-form solution.
+    alg = MTKTearing.DefaultReassembleAlgorithm(;
+        inline_linear_sccs = true, analytical_linear_scc_limit = 2)
+    @test occursin("safe_ldiv", string(observed(mtkcompile(sys; reassemble_alg = alg))))
+    alg = MTKTearing.DefaultReassembleAlgorithm(;
+        inline_linear_sccs = true, analytical_linear_scc_limit = 2, cramer_linear_sccs = true)
+    ssys = mtkcompile(sys; reassemble_alg = alg)
+    @test length(unknowns(ssys)) == 1
+    @test !occursin("safe_ldiv", string(observed(ssys)))
+    f = ModelingToolkit.build_explicit_observed_function(ssys, [x, y])
+    p = ModelingToolkit.MTKParameters(ssys, Dict())
+    @test f([0.0], p, 0.0) ≈ [2 / 3, 1 / 3]
+    sv = 0.7
+    A = [sin(sv) cos(sv)+2; cos(sv)+2 sin(sv)]
+    @test f([sv], p, 0.0) ≈ A \ [1.0, 2.0]
+end
