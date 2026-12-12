@@ -297,23 +297,26 @@ function TearingState(sys::System, source_info::Union{Nothing, MTKBase.EquationS
             if !in(v, dvs)
                 arr, isidx = MTKBase.split_indexed_var(v)
                 if isidx
-                    # Handles cases list `D(x[1:2])`.
-                    if SU.is_array_shape(SU.shape(v)) && SU.shape(v) isa SU.ShapeVecT
-                        for idx in SU.stable_eachindex(v)
-                            push!(auxiliary_vars, v[idx])
-                        end
-                        continue
-                    end
-                    # Handles cases like `x[i]` where `i` is a variable.
+                    # Handle runtime indices before scalarizing slices such as x[k, :].
                     if any(!SU.isconst, Iterators.drop(arguments(v), 1)) && SU.shape(arr) isa SU.ShapeVecT
                         for idx in SU.stable_eachindex(arr)
                             push!(auxiliary_vars, arr[idx])
                             arr[idx] in dvs && push!(incidence, arr[idx])
                         end
                         for arg in Iterators.drop(arguments(v), 1)
+                            # For x[ix[k]], validate the parameters ix and k separately.
                             SU.search_variables!(
-                                auxiliary_vars, arg; is_atomic = MTKBase.OperatorIsAtomic{SU.Operator}()
+                                auxiliary_vars, arg;
+                                is_atomic = u -> MTKBase.OperatorIsAtomic{SU.Operator}()(u) &&
+                                    !(is_symbolically_indexed(u) && arguments(u)[1] in ps)
                             )
+                        end
+                        continue
+                    end
+                    # Handles cases like `D(x[1:2])`.
+                    if SU.is_array_shape(SU.shape(v)) && SU.shape(v) isa SU.ShapeVecT
+                        for idx in SU.stable_eachindex(v)
+                            push!(auxiliary_vars, v[idx])
                         end
                         continue
                     end

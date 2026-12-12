@@ -319,7 +319,7 @@ const _SUPPORTS_NEED_REMAINDER = isdefined(Symbolics, :SUPPORTS_LINEAR_EXPANDER_
 
 function is_symbolically_indexed(v::SymbolicT)
     return @match v begin
-        BSImpl.Term(; f, args) && if f === getindex end => any(!SU.isconst, Iterators.drop(args, 1))
+        BSImpl.Term(; f, args) && if f === getindex end => any(MTKBase.is_runtime_index, Iterators.drop(args, 1))
         BSImpl.Term(; f, args) && if f isa SU.Operator && length(args) == 1 end => is_symbolically_indexed(args[1])
         _ => false
     end
@@ -332,24 +332,44 @@ Return the variables that `ex` can read through a non-constant index, such as `x
 or `x[1]` in `[x[1], 2][k]`.
 """
 function symbolically_indexed_vars(ex::SymbolicT)
+    reads = Set{SymbolicT}()
+    SU.search_variables!(
+        reads, ex; is_atomic = is_symbolically_indexed,
+        recurse = v -> SU.iscall(v) && !SU.default_is_atomic(v)
+    )
+    isempty(reads) && return reads
     indexed = Set{SymbolicT}()
-    vars = Set{SymbolicT}()
-    SU.search_variables!(vars, ex; is_atomic = v -> SU.default_is_atomic(v) || is_symbolically_indexed(v))
-    for v in vars
-        is_symbolically_indexed(v) || continue
-        inner = v
-        while operation(inner) !== getindex
-            inner = only(arguments(inner))
-        end
-        arr = arguments(inner)[1]
-        if SU.default_is_atomic(arr)
-            # `D(x[k])` reads `D(x)`, the parent that `split_indexed_var` gives for `D(x[1])`
-            push!(indexed, MTKBase.split_indexed_var(v)[1])
-        else
-            SU.search_variables!(indexed, arr)
-        end
+    for v in reads
+        # Preserve D in D(x[k]) and follow nested lookups in array literals.
+        arr, _ = MTKBase.split_indexed_var(v)
+        SU.search_variables!(
+            indexed, arr;
+            is_atomic = u -> SU.default_is_atomic(u) && !is_symbolically_indexed(u)
+        )
     end
     return indexed
+end
+
+# In [x[2], y][k], linear expansion for x[1] sees the shared parent x and tries
+# to scalarize with the symbolic k. Keep sibling elements opaque during expansion.
+function expand_indexed(lex, term, var, indexed = nothing; need_remainder = true)
+    if SU.iscall(var) && operation(var) === getindex
+        indexed === nothing && (indexed = symbolically_indexed_vars(term))
+        if !isempty(indexed)
+            siblings = Dict{SymbolicT, SymbolicT}()
+            for v in indexed
+                SU.iscall(v) && operation(v) === getindex || continue
+                isequal(arguments(v)[1], arguments(var)[1]) && !isequal(v, var) || continue
+                siblings[v] = SU.term(Returns(v); type = SU.symtype(v), shape = SU.shape(v))
+            end
+            if !isempty(siblings)
+                a, b, lin = lex(SU.substitute(term, siblings))
+                restore = Dict(value => key for (key, value) in siblings)
+                return SU.substitute(a, restore), SU.substitute(b, restore), lin
+            end
+        end
+    end
+    return _SUPPORTS_NEED_REMAINDER ? lex(term; need_remainder) : lex(term)
 end
 
 function StateSelection.find_eq_solvables!(state::TearingState, ieq, to_rm = Int[], coeffs = nothing;
@@ -395,7 +415,7 @@ function StateSelection.find_eq_solvables!(state::TearingState, ieq, to_rm = Int
         # subsystem, so the remainder (needed only for peeling/homogeneity) is dead
         # weight — ask the expander to skip rebuilding it (when supported).
         lex = MTKBase.get_linear_expander_for!(sys, var, true)
-        a, b, islinear = _SUPPORTS_NEED_REMAINDER ? lex(term; need_remainder = all_int_vars) : lex(term)
+        a, b, islinear = expand_indexed(lex, term, var, symbolically_indexed; need_remainder = all_int_vars)
         islinear || (all_int_vars = false; continue)
         if !SU.isconst(a)
             all_int_vars = false

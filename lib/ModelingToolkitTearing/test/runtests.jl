@@ -792,8 +792,9 @@ end
 @testset "`x[k]` with a parameter `k` is incident on every element of `x`" begin
     @variables x[1:3] y
     @parameters k::Int = 3
+    @parameters ix[1:3]::Int
     xs = collect(x)
-    for eq in [0 ~ y^3 + y - x[k], 0 ~ 2x[1] - x[k] - 1]
+    for eq in [0 ~ y^3 + y - x[k], 0 ~ 2x[1] - x[k] - 1, 0 ~ 2x[1] - x[ix[k]] - 1]
         eqs = [eq, 0 ~ y - 1, 0 ~ x[2]^3 + x[2] - 10, 0 ~ x[3]^3 + x[3] - 2]
         ts = TearingState(System(eqs; name = :sys); sort_eqs = false)
         x_idxs = [findfirst(isequal(unwrap(xi)), ts.fullvars)::Int for xi in xs]
@@ -813,6 +814,45 @@ end
     x1 = findfirst(isequal(unwrap(x[1])), ts.fullvars)::Int
     @test Graphs.has_edge(ts.structure.graph, BipartiteEdge(1, x1))
     @test !Graphs.has_edge(ts.structure.solvable_graph, BipartiteEdge(1, x1))
+end
+
+@testset "Fixed array loops keep the ODE explicit" begin
+    @variables x(t)[1:3] w(t)
+    u = unwrap(x)
+    reversed = Symbolics.wrap(sum(SU.@arrayop (i,) u[4 - i]))
+    eqs = [0 ~ w + reversed - 4x[1], 0 ~ x[2] - 2, 0 ~ x[3] - 3, D(w) ~ -x[1]]
+    @mtkcompile sys = System(eqs, t)
+    @test isequal(only(equations(sys)).lhs, unwrap(D(w)))
+end
+
+@testset "Selecting a sibling element keeps the ODE explicit" begin
+    @variables x(t)[1:2] y(t)[1:2] z(t) w(t)
+    @parameters k::Int = 1
+    for coupled in (false, true)
+        eqs = [
+            0 ~ 3x[1] - y[k] - (coupled ? z : 1), 0 ~ 2x[2] - 4,
+            y[1] ~ x[2], y[2] ~ 3, D(w) ~ x[1],
+        ]
+        coupled && push!(eqs, 0 ~ 5z - 2x[1] - 1)
+        alg = MTKTearing.DefaultReassembleAlgorithm(; inline_linear_sccs = true)
+        @mtkcompile sys = System(eqs, t) reassemble_alg = alg
+        @test isequal(only(equations(sys)).lhs, unwrap(D(w)))
+    end
+end
+
+@testset "Runtime slices retain the incidence of their array" begin
+    @variables x[1:2, 1:2]
+    @parameters k::Int
+    for slice in (x[k, :], x[:, k])
+        @named sys = System([0 ~ 5x[1, 1] - sum(slice) - 1], vec(collect(x)), [k])
+        ts = TearingState(sys; sort_eqs = false)
+        StateSelection.find_solvables!(ts)
+        for xi in collect(x)
+            j = findfirst(isequal(unwrap(xi)), ts.fullvars)::Int
+            @test Graphs.has_edge(ts.structure.graph, BipartiteEdge(1, j))
+            @test !Graphs.has_edge(ts.structure.solvable_graph, BipartiteEdge(1, j))
+        end
+    end
 end
 
 @testset "Inline linear SCCs do not solve for `x[1]` from `x[k]`" begin
@@ -836,6 +876,14 @@ end
     @variables x(t)[1:2] z(t)
     @parameters k::Int = 1
     @named sys = System([D(x[1]) ~ -x[1] + z, D(x[2]) ~ -2x[2] + z, 0 ~ x[k] - exp(-t)], t)
+    ts = TearingState(sys; sort_eqs = false)
+    StateSelection.find_solvables!(ts)
+    row = StateSelection.eq_derivative!(ts, 3)
+    for xi in collect(x)
+        j = findfirst(isequal(unwrap(D(xi))), ts.fullvars)::Int
+        @test Graphs.has_edge(ts.structure.graph, BipartiteEdge(row, j))
+        @test !Graphs.has_edge(ts.structure.solvable_graph, BipartiteEdge(row, j))
+    end
     @test mtkcompile(sys) isa System
 end
 
