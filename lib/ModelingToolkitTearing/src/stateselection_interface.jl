@@ -74,9 +74,11 @@ StateSelection.get_mm(ts::TearingState) = ts.mm
 """
     $TYPEDSIGNATURES
 
-Whether `v` is a derivative, of any order, of one of the `inputs`.
+Whether `v` is a derivative, of any order, of one of the `inputs`, and not one of the
+`inputs` itself.
 """
 function is_input_derivative(v::SymbolicT, inputs)
+    v in inputs && return false
     found = false
     @match v begin
         BSImpl.Term(; f, args) && if f isa Differential end => begin
@@ -100,7 +102,10 @@ function input_derivatives(ts::TearingState, ex::SymbolicT)
     vs = Set{SymbolicT}()
     SU.search_variables!(vs, ex; is_atomic = MTKBase.OperatorIsAtomic{Differential}())
     for v in vs
-        is_input_derivative(v, inputs) && push!(result, v)
+        is_input_derivative(v, inputs) || continue
+        # A derivative of an array-valued input is a variable through its elements.
+        SU.is_array_shape(SU.shape(v)) && continue
+        push!(result, v)
     end
     return result
 end

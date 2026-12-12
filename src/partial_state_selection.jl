@@ -183,13 +183,19 @@ function dummy_derivative_graph!(state::TransformationState, jac = nothing;
     # linear subsystem matrix with differentiated rows (`eq_derivative!`).
     dummy_derivative_graph!(
         state.structure, var_eq_matching, jac, state_priority, log; mm = get_mm(state),
-        has_known_variables = !isempty(known_variable_incidence(state)))
+        has_known_variables = !isempty(known_variable_incidence(state)),
+        known_derivatives = known_derivative_variables(state))
 end
 
 struct DummyDerivativeSummary
     var_sccs::Vector{Vector{Int}}
     state_priority::Vector{Vector{Float64}}
 end
+
+# Whether `var` is a candidate for a dummy derivative: a derivative of a variable that is
+# present in the system.
+is_dummy_candidate(structure::SystemStructure, diff_to_var, var::Int) =
+    diff_to_var[var] !== nothing && is_present(structure, var)
 
 """
     $(TYPEDSIGNATURES)
@@ -214,7 +220,8 @@ Returns the merged list of variable blocks; SCCs without coupling are returned
 unchanged (in particular the result is `===` the input when nothing merges).
 """
 function merge_dummy_derivative_blocks(
-        structure::SystemStructure, var_eq_matching, var_sccs::Vector{Vector{Int}})
+        structure::SystemStructure, var_eq_matching, var_sccs::Vector{Vector{Int}},
+        known_derivatives::BitSet = BitSet())
     (; eq_to_diff, var_to_diff, graph) = structure
     diff_to_eq = invview(eq_to_diff)
     diff_to_var = invview(var_to_diff)
@@ -224,8 +231,22 @@ function merge_dummy_derivative_blocks(
     scc_of_candidate = zeros(Int, ndsts(graph))
     for (i, vars) in enumerate(var_sccs), var in vars
         var_eq_matching[var] isa Int || continue
-        (diff_to_var[var] !== nothing && is_present(structure, var)) || continue
+        is_dummy_candidate(structure, diff_to_var, var) || continue
         scc_of_candidate[var] = i
+    end
+    # With known quantities, a differentiated equation may be incident only to lower-order
+    # derivatives of the candidates of another SCC, e.g. `D(q) ~ D(x)` obtained from
+    # `x ~ q` with the input `q`, in which `D(q)` is not a candidate. Its dummy derivative
+    # is selected among those lower-order derivatives, so the SCCs are merged as well.
+    if !isempty(known_derivatives)
+        for (i, vars) in enumerate(var_sccs), var in vars
+            scc_of_candidate[var] == i || continue
+            v = diff_to_var[var]
+            while v !== nothing && is_dummy_candidate(structure, diff_to_var, v)
+                scc_of_candidate[v] == 0 && (scc_of_candidate[v] = i)
+                v = diff_to_var[v]
+            end
+        end
     end
 
     # Union-find over SCC indices, merging along differentiated equations that are
@@ -288,7 +309,8 @@ function dummy_derivative_graph!(
         structure::SystemStructure, var_eq_matching, jac = nothing,
         state_priority = nothing, ::Val{log} = Val(false);
         tearing_alg::TearingAlgorithm = DummyDerivativeTearing(),
-        mm = nothing, has_known_variables::Bool = false, kwargs...) where {log}
+        mm = nothing, has_known_variables::Bool = false,
+        known_derivatives::BitSet = BitSet(), kwargs...) where {log}
     (; eq_to_diff, var_to_diff, graph) = structure
     diff_to_eq = invview(eq_to_diff)
     diff_to_var = invview(var_to_diff)
@@ -313,7 +335,8 @@ function dummy_derivative_graph!(
     end
 
     var_sccs = find_var_sccs(graph, var_eq_matching)
-    var_sccs = merge_dummy_derivative_blocks(structure, var_eq_matching, var_sccs)
+    var_sccs = merge_dummy_derivative_blocks(
+        structure, var_eq_matching, var_sccs, known_derivatives)
     var_perm = Int[]
     var_dummy_scc = Vector{Int}[]
     var_state_priority = Vector{Float64}[]
@@ -329,6 +352,7 @@ function dummy_derivative_graph!(
     new_eqs = Int[]
     new_vars = Int[]
     eqs_set = BitSet()
+    deferred = Int[]
     for vars′ in var_sccs
         empty!(eqs)
         empty!(vars)
@@ -339,9 +363,21 @@ function dummy_derivative_graph!(
             if var_to_diff[var] !== nothing
                 error("Invalid SCC")
             end
-            (diff_to_var[var] !== nothing && is_present(structure, var)) && push!(vars, var)
+            is_dummy_candidate(structure, diff_to_var, var) &&
+                push!(vars, var)
         end
         isempty(eqs) && continue
+        # An equation that is incident to no candidate of the highest level is incident
+        # only to lower-order candidates (see `merge_dummy_derivative_blocks`); it is
+        # deferred to the level of those candidates.
+        empty!(deferred)
+        if !isempty(known_derivatives)
+            filter!(eqs) do eq
+                any(in(vars), 𝑠neighbors(graph, eq)) && return true
+                push!(deferred, eq)
+                return false
+            end
+        end
 
         rank_matching = Matching(max(nvars, neqs))
         isfirst = true
@@ -349,6 +385,7 @@ function dummy_derivative_graph!(
         if jac !== nothing
             J = jac(eqs, vars)
         end
+        isempty(deferred) || (J = nothing)
         if J !== nothing
             is_all_small_int = true
             for i in eachindex(J)
@@ -444,6 +481,13 @@ function dummy_derivative_graph!(
                     push!(next_var_idxs, i)
                 end
                 push!(new_vars, ∫var)
+            end
+            if !isempty(deferred)
+                filter!(deferred) do eq
+                    any(in(new_vars), 𝑠neighbors(graph, eq)) || return true
+                    push!(new_eqs, eq)
+                    return false
+                end
             end
             eqs, new_eqs = new_eqs, eqs
             vars, new_vars = new_vars, vars
