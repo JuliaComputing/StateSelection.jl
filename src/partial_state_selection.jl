@@ -432,10 +432,21 @@ function dummy_derivative_graph!(
             elseif J !== nothing && !isfirst
                 J = J[next_eq_idxs, next_var_idxs]
             end
+            # The Jacobian of a level that receives deferred equations is computed anew, and
+            # its elimination can overflow; the structural selection is used instead.
+            N = nothing
+            if !iszero(nrows) && J !== nothing
+                N = try
+                    bareiss.nullspace(J; col_order) # modifies col_order
+                catch err
+                    err isa OverflowError && !isempty(known_derivatives) || rethrow()
+                    nothing
+                end
+                N === nothing && (J = nothing)
+            end
             if iszero(nrows)
                 rank = 0
-            elseif J !== nothing
-                N = bareiss.nullspace(J; col_order) # modifies col_order
+            elseif N !== nothing
                 rank = length(col_order) - size(N, 2)
                 for i in 1:rank
                     push!(dummy_derivatives, vars[col_order[i]])

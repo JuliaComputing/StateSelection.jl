@@ -167,11 +167,14 @@ end
 
 Throw an `InvalidSystemException` if index reduction of a system with known quantities that
 are not variables of its structure (see [`known_variable_incidence`](@ref)) introduces
-derivatives of them that no equation determines. `added_vars` are the variables that the
+derivatives of them and leaves highest-order variables that no equation determines. `added_vars` are the variables that the
 differentiation of equations introduced, i.e. the derivatives of known quantities; the
 consistency check before index reduction cannot count them.
 """
 function check_undetermined_variables(state::TransformationState, var_eq_matching, varwhitelist, added_vars)
+    # Without introduced derivatives, undetermined variables are diagnosed by the checks
+    # after index reduction.
+    isempty(added_vars) && return nothing
     var_to_diff = state.structure.var_to_diff
     introduced = Int[]
     for v in added_vars
@@ -180,9 +183,9 @@ function check_undetermined_variables(state::TransformationState, var_eq_matchin
             v = var_to_diff[v]
         end
     end
-    # Other undetermined variables are diagnosed by the checks after index reduction.
-    undetermined = filter(v -> varwhitelist[v] && var_eq_matching[v] === unassigned,
-        introduced)
+    unique!(introduced)
+    undetermined = findall(v -> varwhitelist[v] && var_eq_matching[v] === unassigned,
+        eachindex(varwhitelist))
     isempty(undetermined) && return nothing
     names(idxs) = get_fullvars(state)[idxs]
     io = IOBuffer()
