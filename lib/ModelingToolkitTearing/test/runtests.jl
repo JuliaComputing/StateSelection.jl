@@ -1182,13 +1182,4 @@ end
     A = [sin(sv) cos(sv)+2; cos(sv)+2 sin(sv)]
     @test f([sv], p, 0.0) ≈ A \ [1.0, 2.0]
 
-    # Large integer coefficients do not overflow in the determinant
-    @parameters pk
-    k = 5_000_000_000
-    @named sys = System([D(s) ~ 1, k * s * x + k * (s + pk) * y ~ 1,
-        k * (s + pk) * x - k * s * y ~ 2], t)
-    ssys = mtkcompile(sys; reassemble_alg = alg)
-    f = ModelingToolkit.build_explicit_observed_function(ssys, [x, y])
-    p = ModelingToolkit.MTKParameters(ssys, Dict(pk => 0.0))
-    @test f([inv(k)], p, 0.0) ≈ [1.5, -0.5]
 end

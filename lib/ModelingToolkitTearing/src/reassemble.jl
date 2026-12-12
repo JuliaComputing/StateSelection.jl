@@ -55,6 +55,22 @@ function substitute_derivatives_algevars!(
         for eq in Iterators.flatten((observed(sys), ts.additional_observed))
             add_name!(eq.lhs)
         end
+        # The names of the dummy derivatives that are generated below
+        dummy_name(v) = MTKBase.getname(MTKBase.diff2term_with_unit(v, iv))
+        for v in fullvars
+            SU.iscall(v) && SU.operation(v) isa Differential || continue
+            is_input_derivative(v, inputs) || push!(taken, dummy_name(v))
+        end
+        # Whether `x_t` renamed to `n` and the names of its derivatives up to `order` are free
+        function isfree(x_t, n, order)
+            n in taken && return false
+            y = n == MTKBase.getname(x_t) ? x_t : Symbolics.rename(x_t, n)
+            for _ in 1:order
+                y = MTKBase.diff2term_with_unit(D(y), iv)
+                MTKBase.getname(y) in taken && return false
+            end
+            return true
+        end
         chosen = Dict{Symbol, Symbol}()
         for var in 1:length(fullvars)
             diff_to_var[var] === nothing || continue
@@ -62,9 +78,15 @@ function substitute_derivatives_algevars!(
             is_input_derivative(dd, inputs) || continue
             x_t = MTKBase.diff2term_with_unit(dd, iv)
             name = MTKBase.getname(x_t)
+            order = 0
+            dx = var
+            while (dx = var_to_diff[dx]) !== nothing
+                order += 1
+            end
             newname = get!(chosen, name) do
+                _can_rename(x_t) || return name
                 n = name
-                while n in taken
+                while !isfree(x_t, n, order)
                     n = Symbol(:_, n)
                 end
                 push!(taken, n)
@@ -554,7 +576,7 @@ function generate_system_equations!(state::TearingState, neweqs::Vector{Equation
         # algebraic variables.
         linsol_result = nothing
         if !is_disc && inline_linear_sccs
-            linsol_result = get_linear_scc_linsol(state, escc, vscc, neweqs, var_eq_matching, full_var_eq_matching, total_sub, analytical_linear_scc_limit, simplify; cramer = cramer_linear_sccs)
+            linsol_result = get_linear_scc_linsol(state, escc, vscc, neweqs, var_eq_matching, full_var_eq_matching, total_sub, analytical_linear_scc_limit, simplify; cramer = cramer_linear_sccs, allow_symbolic, allow_parameter)
         end
         if linsol_result isa Tuple{SymbolicT, BitVector, BitVector}
             linsol, eqs_mask, vars_mask = linsol_result
@@ -918,20 +940,39 @@ const InlineLinsolveCachesT = Dict{Tuple{DataType, Dims{2}}, Any}
     $TYPEDSIGNATURES
 
 The solution of `A x = b` for a matrix `A` of dimension 2 by Cramer's rule, or `nothing`
-if the determinant of `A` is zero symbolically. Integer coefficients are converted to
-floating-point numbers, so that the products in the determinant cannot overflow.
+if the determinant of `A` is zero for all values of its variables.
 """
 function _cramer_solve(A::Matrix{Num}, b::AbstractVector)
-    # The product with a floating-point number makes integer coefficients, also those of
-    # products in an expression, floating-point numbers.
-    fl(x) = 1.0 * Symbolics.wrap(Symbolics.unwrap(x))
-    a11, a21, a12, a22 = fl(A[1, 1]), fl(A[2, 1]), fl(A[1, 2]), fl(A[2, 2])
-    b1, b2 = fl(b[1]), fl(b[2])
+    a11, a21, a12, a22 = A[1, 1], A[2, 1], A[1, 2], A[2, 2]
+    b1, b2 = Symbolics.wrap(b[1]), Symbolics.wrap(b[2])
     d = a11 * a22 - a12 * a21
-    SU._iszero(Symbolics.unwrap(Symbolics.expand(d))) && return nothing
+    _is_identically_zero(Symbolics.unwrap(d)) && return nothing
     return SymbolicT[Symbolics.unwrap((b1 * a22 - a12 * b2) / d),
         Symbolics.unwrap((a11 * b2 - b1 * a21) / d)]
 end
+
+"""
+    $TYPEDSIGNATURES
+
+Whether the expression `ex` is zero for all values of its variables. A nonzero value at
+fixed values of the variables proves that it is not; otherwise `ex` is expanded.
+"""
+function _is_identically_zero(ex)
+    SU._iszero(ex) && return true
+    vars = Symbolics.get_variables(ex)
+    vals = Dict{SymbolicT, Float64}(v => 0.6180339887498949 + 0.1i for (i, v) in enumerate(vars))
+    val = try
+        SU.unwrap_const(Symbolics.unwrap(Symbolics.substitute(ex, vals)))
+    catch
+        nothing
+    end
+    val isa Number && isfinite(val) && !iszero(val) && return false
+    return SU._iszero(Symbolics.unwrap(Symbolics.expand(ex)))
+end
+
+# Whether `Symbolics.rename` applies to `x`, a variable, a called variable or an element.
+_can_rename(x) = SU.issym(x) || SU.iscall(x) && (SU.operation(x) === getindex ?
+    _can_rename(SU.arguments(x)[1]) : SU.issym(SU.operation(x)))
 
 """
     $TYPEDSIGNATURES
@@ -1751,7 +1792,8 @@ $TYPEDFIELDS
     zero only where the linear system is singular, whereas the symbolic LU factorization
     divides by pivots that can be zero where the linear system is nonsingular. Cramer's
     rule is forward stable for dimension 2; the determinant can overflow or underflow for
-    coefficients of extreme magnitude.
+    coefficients of extreme magnitude, and products of integer coefficients overflow as in
+    the symbolic LU factorization.
     """
     cramer_linear_sccs::Bool = false
 end
