@@ -166,16 +166,13 @@ end
     check_undetermined_variables(state, var_eq_matching, varwhitelist, added_vars)
 
 Throw an `InvalidSystemException` if index reduction of a system with known quantities that
-are not variables of its structure (see [`known_variable_incidence`](@ref)) leaves
-highest-order variables that no equation determines. `added_vars` are the variables that the
+are not variables of its structure (see [`known_variable_incidence`](@ref)) introduces
+derivatives of them that no equation determines. `added_vars` are the variables that the
 differentiation of equations introduced, i.e. the derivatives of known quantities; the
 consistency check before index reduction cannot count them.
 """
 function check_undetermined_variables(state::TransformationState, var_eq_matching, varwhitelist, added_vars)
     var_to_diff = state.structure.var_to_diff
-    undetermined = findall(v -> varwhitelist[v] && var_eq_matching[v] === unassigned,
-        eachindex(varwhitelist))
-    isempty(undetermined) && return nothing
     introduced = Int[]
     for v in added_vars
         while v !== nothing
@@ -183,17 +180,19 @@ function check_undetermined_variables(state::TransformationState, var_eq_matchin
             v = var_to_diff[v]
         end
     end
+    # Other undetermined variables are diagnosed by the checks after index reduction.
+    undetermined = filter(v -> varwhitelist[v] && var_eq_matching[v] === unassigned,
+        introduced)
+    isempty(undetermined) && return nothing
     names(idxs) = get_fullvars(state)[idxs]
     io = IOBuffer()
-    if !isempty(introduced)
-        println(io, "Index reduction differentiated equations that contain inputs and \
-            introduced the derivatives")
-        Base.print_array(io, names(introduced))
-        println(io, "\nwhich are unknowns of the system.")
-    end
-    println(io, "The equations do not determine the variables")
+    println(io, "Index reduction differentiated equations that contain inputs and \
+        introduced the derivatives")
+    Base.print_array(io, names(introduced))
+    println(io, "\nwhich are unknowns of the system. The equations do not determine the \
+        variables")
     Base.print_array(io, names(undetermined))
-    println(io, "\nThe derivatives of the inputs must be determined by the equations of the \
-        system or be inputs of the system themselves.")
+    println(io, "\nThe derivatives of the inputs that index reduction introduces must be \
+        determined by the equations of the system.")
     throw(InvalidSystemException(String(take!(io))))
 end
