@@ -292,6 +292,16 @@ function merge_dummy_derivative_blocks(
     return [buckets[r] for r in order]
 end
 
+# `J` if all its entries are integers representable as `Int8`, converted to `Int`, else
+# `nothing`.
+function _small_int_jacobian(J)
+    J === nothing && return nothing
+    for x in J
+        isinteger(x) && typemin(Int8) <= Int(x) <= typemax(Int8) || return nothing
+    end
+    return Int.(J)
+end
+
 """
     $TYPEDSIGNATURES
 
@@ -381,23 +391,16 @@ function dummy_derivative_graph!(
 
         rank_matching = Matching(max(nvars, neqs))
         isfirst = true
-        J = nothing
-        if jac !== nothing
-            J = jac(eqs, vars)
-        end
-        isempty(deferred) || (J = nothing)
-        if J !== nothing
-            is_all_small_int = true
-            for i in eachindex(J)
-                x = J[i]
-                is_all_small_int = isinteger(x) && typemin(Int8) <= Int(x) <= typemax(Int8)
-                is_all_small_int || break
-            end
-            J = is_all_small_int ? Int.(J) : nothing
-        end
+        # The Jacobian is computed anew at a level that receives deferred equations, since
+        # it cannot be obtained from the rows of the level above.
+        recompute = false
+        J = jac === nothing || isempty(eqs) ? nothing : _small_int_jacobian(jac(eqs, vars))
         while true
             nrows = length(eqs)
-            iszero(nrows) && break
+            if iszero(nrows)
+                # All equations of this level are deferred to a lower level
+                (isempty(deferred) || isempty(vars)) && break
+            end
 
             if state_priority !== nothing && isfirst
                 sp = extended_sp.(vars)
@@ -423,10 +426,15 @@ function dummy_derivative_graph!(
             # state selection.)
             #
             # 3. If the Jacobian is a polynomial matrix, use Gröbner basis (?)
-            if J !== nothing
-                if !isfirst
-                    J = J[next_eq_idxs, next_var_idxs]
-                end
+            if recompute
+                J = jac === nothing || isempty(eqs) ? nothing : _small_int_jacobian(jac(eqs, vars))
+                recompute = false
+            elseif J !== nothing && !isfirst
+                J = J[next_eq_idxs, next_var_idxs]
+            end
+            if iszero(nrows)
+                rank = 0
+            elseif J !== nothing
                 N = bareiss.nullspace(J; col_order) # modifies col_order
                 rank = length(col_order) - size(N, 2)
                 for i in 1:rank
@@ -486,6 +494,7 @@ function dummy_derivative_graph!(
                 filter!(deferred) do eq
                     any(in(new_vars), 𝑠neighbors(graph, eq)) || return true
                     push!(new_eqs, eq)
+                    recompute = true
                     return false
                 end
             end

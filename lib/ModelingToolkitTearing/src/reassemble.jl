@@ -41,18 +41,43 @@ function substitute_derivatives_algevars!(
     inputs = MTKBase.get_inputs(sys)
     if !isempty(inputs) && iv !== nothing
         input_rules = Dict{SymbolicT, SymbolicT}()
+        # The generated names must differ from the names of the variables, parameters
+        # (among them the inputs) and observed variables of the system. The elements of an
+        # array share one name.
+        taken = Set{Symbol}()
+        function add_name!(v)
+            # Derivatives are named by `diff2term` below; other operators have no name
+            SU.iscall(v) && SU.operation(v) isa SU.Operator && return
+            push!(taken, MTKBase.getname(v))
+        end
+        foreach(add_name!, fullvars)
+        foreach(add_name!, MTKBase.parameters(sys))
+        for eq in Iterators.flatten((observed(sys), ts.additional_observed))
+            add_name!(eq.lhs)
+        end
+        chosen = Dict{Symbol, Symbol}()
         for var in 1:length(fullvars)
             diff_to_var[var] === nothing || continue
             dd = fullvars[var]
             is_input_derivative(dd, inputs) || continue
             x_t = MTKBase.diff2term_with_unit(dd, iv)
+            name = MTKBase.getname(x_t)
+            newname = get!(chosen, name) do
+                n = name
+                while n in taken
+                    n = Symbol(:_, n)
+                end
+                push!(taken, n)
+                n
+            end
+            newname == name || (x_t = Symbolics.rename(x_t, newname))
             input_rules[dd] = x_t
             # The derivative of an element of an array-valued input is an element of the
             # renamed array, which also replaces the derivative of the whole array.
             u = only(SU.arguments(dd))
             if SU.iscall(u) && SU.operation(u) === getindex && SU.iscall(x_t) &&
                SU.operation(x_t) === getindex
-                input_rules[D(SU.arguments(u)[1])] = SU.arguments(x_t)[1]
+                input_rules[SU.operation(dd)(SU.arguments(u)[1])] = SU.arguments(x_t)[1]
             end
             fullvars[var] = x_t
             dx = var
@@ -892,33 +917,20 @@ const InlineLinsolveCachesT = Dict{Tuple{DataType, Dims{2}}, Any}
 """
     $TYPEDSIGNATURES
 
-The determinant of the square matrix `M` of dimension 2 or 3, by cofactor expansion.
-"""
-function _small_det(M::AbstractMatrix)
-    size(M, 1) == 2 && return M[1, 1] * M[2, 2] - M[1, 2] * M[2, 1]
-    return M[1, 1] * (M[2, 2] * M[3, 3] - M[2, 3] * M[3, 2]) -
-           M[1, 2] * (M[2, 1] * M[3, 3] - M[2, 3] * M[3, 1]) +
-           M[1, 3] * (M[2, 1] * M[3, 2] - M[2, 2] * M[3, 1])
-end
-
-"""
-    $TYPEDSIGNATURES
-
-The solution of `A x = b` for a matrix `A` of dimension 2 or 3 by Cramer's rule, or
-`nothing` if the determinant of `A` is zero symbolically.
+The solution of `A x = b` for a matrix `A` of dimension 2 by Cramer's rule, or `nothing`
+if the determinant of `A` is zero symbolically. Integer coefficients are converted to
+floating-point numbers, so that the products in the determinant cannot overflow.
 """
 function _cramer_solve(A::Matrix{Num}, b::AbstractVector)
-    d = _small_det(A)
-    SU._iszero(Symbolics.unwrap(d)) && return nothing
-    x = Vector{SymbolicT}(undef, length(b))
-    for i in eachindex(b)
-        Ai = copy(A)
-        for j in eachindex(b)
-            Ai[j, i] = Symbolics.wrap(b[j])
-        end
-        x[i] = Symbolics.unwrap(_small_det(Ai) / d)
-    end
-    return x
+    # The product with a floating-point number makes integer coefficients, also those of
+    # products in an expression, floating-point numbers.
+    fl(x) = 1.0 * Symbolics.wrap(Symbolics.unwrap(x))
+    a11, a21, a12, a22 = fl(A[1, 1]), fl(A[2, 1]), fl(A[1, 2]), fl(A[2, 2])
+    b1, b2 = fl(b[1]), fl(b[2])
+    d = a11 * a22 - a12 * a21
+    SU._iszero(Symbolics.unwrap(Symbolics.expand(d))) && return nothing
+    return SymbolicT[Symbolics.unwrap((b1 * a22 - a12 * b2) / d),
+        Symbolics.unwrap((a11 * b2 - b1 * a21) / d)]
 end
 
 """
@@ -1039,7 +1051,7 @@ function get_linear_scc_linsol(state::TearingState, alg_eqs::Vector{Int},
     # only where the linear system is singular, so it requires no condition on the
     # coefficients. The divisors of the LU factorization are pivots chosen symbolically,
     # which can be zero where the linear system is nonsingular.
-    if cramer && 2 <= N <= min(3, analytical_linear_scc_limit)
+    if cramer && N == 2 && N <= analytical_linear_scc_limit
         x = _cramer_solve(A, b)
         x === nothing || return (BSImpl.Const{VartypeT}(x), eqs_mask, vars_mask)
     end
@@ -1732,12 +1744,14 @@ $TYPEDFIELDS
     """
     analytical_linear_scc_limit::Int = 2
     """
-    If `inline_linear_sccs == true`, whether a system of linear equations of dimension 2
-    or 3, up to `analytical_linear_scc_limit`, is solved by Cramer's rule, also when its
+    If `inline_linear_sccs == true` and `analytical_linear_scc_limit >= 2`, whether a system
+    of linear equations of dimension 2 is solved by Cramer's rule, also when its
     coefficients do not satisfy the conditions of the keyword arguments `allow_symbolic`
     and `allow_parameter`. The only divisor of this solution is the determinant, which is
     zero only where the linear system is singular, whereas the symbolic LU factorization
-    divides by pivots that can be zero where the linear system is nonsingular.
+    divides by pivots that can be zero where the linear system is nonsingular. Cramer's
+    rule is forward stable for dimension 2; the determinant can overflow or underflow for
+    coefficients of extreme magnitude.
     """
     cramer_linear_sccs::Bool = false
 end

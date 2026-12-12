@@ -1126,6 +1126,36 @@ end
     f = ModelingToolkit.build_explicit_observed_function(ssys, [ya]; inputs = [ua])
     p = ModelingToolkit.MTKParameters(ssys, Dict(ua => [3.0, 4.0]))
     @test only(f(Float64[], [[3.0, 4.0]], p, 0.0)) ≈ 100.0
+
+    # The second derivative of an array-valued input whose first derivative is an input
+    @variables qa(t)[1:2] za(t)
+    @named sys = System([D(D(qa)) ~ 3qa, za ~ squared_norm(D(qa))], t)
+    ssys = mtkcompile(sys; inputs = Any[qa, D(qa)])
+    f = ModelingToolkit.build_explicit_observed_function(ssys, [za]; inputs = Any[qa, D(qa)])
+    p = ModelingToolkit.MTKParameters(ssys, Dict(qa => [1.0, 3.0], D(qa) => [0.0, 4.0]))
+    @test only(f(Float64[], [[1.0, 3.0], [0.0, 4.0]], p, 0.0)) ≈ 16.0
+
+    # The generated name of a derivative of an input differs from the declared `uˍt`
+    @variables uˍt(t) b(t)
+    @named sys = System([D(u) ~ a, uˍt ~ b, z ~ uˍt + D(u)], t)
+    ssys = mtkcompile(sys; inputs = [u, a, b], outputs = [z])
+    f = ModelingToolkit.build_explicit_observed_function(ssys, [z]; inputs = [u, a, b])
+    p = ModelingToolkit.MTKParameters(ssys, Dict(u => 2.0, a => 3.0, b => 4.0))
+    @test only(f(Float64[], [2.0, 3.0, 4.0], p, 0.0)) ≈ 7.0
+
+    # Only the derivative of `u` is an input; `u` is not determined, as without inputs
+    @named sys = System([D(x) ~ D(u)], t)
+    ssys = mtkcompile(sys; inputs = [D(u)])
+    @test isequal(unknowns(ssys), [x])
+
+    # All differentiated equations of the highest level are deferred: `D(D(x)) ~ 1` and
+    # `x ~ u` determine `D(D(u))`, and `D(u)` is a state variable.
+    @variables v(t)
+    for eqs in ([x ~ u, D(D(x)) ~ 1], [x ~ u, D(x) ~ v, D(v) ~ 1])
+        @named sys = System(eqs, t)
+        ssys = mtkcompile(sys; inputs = [u])
+        @test length(unknowns(ssys)) == 1
+    end
 end
 
 @testset "Linear systems of dimension 2 solved by Cramer's rule" begin
@@ -1151,4 +1181,14 @@ end
     sv = 0.7
     A = [sin(sv) cos(sv)+2; cos(sv)+2 sin(sv)]
     @test f([sv], p, 0.0) ≈ A \ [1.0, 2.0]
+
+    # Large integer coefficients do not overflow in the determinant
+    @parameters pk
+    k = 5_000_000_000
+    @named sys = System([D(s) ~ 1, k * s * x + k * (s + pk) * y ~ 1,
+        k * (s + pk) * x - k * s * y ~ 2], t)
+    ssys = mtkcompile(sys; reassemble_alg = alg)
+    f = ModelingToolkit.build_explicit_observed_function(ssys, [x, y])
+    p = ModelingToolkit.MTKParameters(ssys, Dict(pk => 0.0))
+    @test f([inv(k)], p, 0.0) ≈ [1.5, -0.5]
 end
