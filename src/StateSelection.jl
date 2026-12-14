@@ -3,6 +3,7 @@ module StateSelection
 using DocStringExtensions
 using Setfield: @set!, @set
 using Graphs
+using DataStructures: IntDisjointSet, find_root!
 import SparseArrays
 import OrderedCollections: OrderedSet
 
