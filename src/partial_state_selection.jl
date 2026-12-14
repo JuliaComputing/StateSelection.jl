@@ -327,10 +327,6 @@ function merge_dummy_derivative_blocks(
     for i in eachindex(var_sccs)
         nsccs[root(i)] += 1
     end
-    nsccs = zeros(Int, length(var_sccs))
-    for i in eachindex(var_sccs)
-        nsccs[root(i)] += 1
-    end
     merged_any = false
     blocks = Vector{Int}[]
     block_of_root = Dict{Int, Int}()
