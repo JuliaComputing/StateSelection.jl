@@ -180,4 +180,11 @@ end
         @test isequal(collect(a.var_eq_matching), collect(b.var_eq_matching))
         @test ea.ddsummary.var_sccs == eb.ddsummary.var_sccs
     end
+    # Block selection compares integer priorities; the SCC path still accepts floats.
+    float_priority(v) = v == 3 ? 50.0 : 0
+    err = ArgumentError("state_priority must return integers when priority_blocks = true, got 50.0")
+    @test_throws err run(float_priority, 50)
+    @test_throws err run(float_priority, 51)
+    float_baseline, _ = run(float_priority, nothing)
+    @test isequal(collect(float_baseline.var_eq_matching), collect(baseline.var_eq_matching))
 end

@@ -184,15 +184,26 @@ Other keyword arguments are forwarded to [`find_solvables!`](@ref) and [`panteli
 Keyword arguments:
 - `state_priority`: a function taking the index of a variable and returning its priority.
   Higher priority variables are more likely to be chosen as states.
-- `preferred_states_threshold`: opt-in integer threshold, defaults to `nothing`.
-  Enables block-level dummy selection among candidates exposed by ordinary Pantelides.
-  It never adds derivatives to make a preferred variable eligible: priorities are best
-  effort, and algebraic coordinates without derivatives cannot become states this way.
-  Block selection activates only when an eligible highest derivative reaches the
-  positive integer cutoff after extending priorities along its derivative chain.
+- `preferred_states_threshold`: opt-in positive integer cutoff, defaults to `nothing` (off).
+  By default, dummy derivatives are chosen separately for each strongly connected
+  component of the Pantelides matching, so priorities are only compared among the
+  variables of one component. When this cutoff is set, the dummy derivatives are
+  instead chosen jointly for each group of highest-order differentiated equations
+  that share highest derivatives. Within a group, the highest derivatives with the
+  lowest priorities are made dummy derivatives first, so the variables with the
+  highest priorities stay states wherever the equations allow it.
+  The candidates are only the highest derivatives that ordinary Pantelides already
+  introduced. No derivatives are added to make a preferred variable eligible:
+  priorities are best effort, and algebraic coordinates without derivatives cannot
+  become states this way.
+  The joint selection is used only if some candidate reaches the cutoff. A
+  candidate's priority is taken over its whole derivative chain: the lowest priority
+  in the chain if any is negative, otherwise the highest. If no candidate reaches the
+  cutoff, the default per-component selection runs unchanged.
   Use 50 for Dyad levels: never = -100, avoid = -50, default = 0,
   prefer = 50, always = 100. Negative priorities become dummy derivatives before
-  default priorities, subject to rank constraints. MTK rounds priorities to Int.
+  default priorities, subject to rank constraints. When this is set, `state_priority`
+  must return integers; MTK rounds priorities to Int.
   Symbolic solvability is independent: downstream `allow_symbolic = true` may be needed
   to solve equations with variable-dependent coefficients, irrespective of priorities.
 """
@@ -238,10 +249,11 @@ Perform the dummy derivatives algorithm.
   return `nothing`.
 - `state_priority` is a function taking the index of a variable and returning its
   priority. Higher priority variables are more likely to be chosen as states.
-- `priority_blocks = true` selects the dummy derivatives per block of differentiated
-  equations that share highest derivatives (instead of per strongly connected component of
-  `var_eq_matching`), so that `state_priority` decides across the whole block; see
-  [`priority_dummy_derivatives!`](@ref).
+- `priority_blocks = false`: when `true`, the dummy derivatives are selected per block of
+  differentiated equations that share highest derivatives (instead of per strongly
+  connected component of `var_eq_matching`), so that `state_priority` decides across the
+  whole block; see [`priority_dummy_derivatives!`](@ref). `state_priority` must then
+  return integers.
 - `priority_threshold = nothing` leaves block selection unconditional when
   `priority_blocks = true`. A supplied cutoff additionally requires an eligible
   highest derivative whose extended chain priority is at least the cutoff; otherwise
@@ -274,10 +286,19 @@ function dummy_derivative_graph!(
             min_p < 0 ? min_p : max_p
         end
     end
+    # Block selection compares integer priorities, as `preferred_states_threshold` does.
+    int_sp = let extended_sp = extended_sp
+        var -> begin
+            p = extended_sp(var)
+            p isa Integer ||
+                throw(ArgumentError("state_priority must return integers when priority_blocks = true, got $(repr(p))"))
+            Int(p)
+        end
+    end
     if priority_blocks && (priority_threshold === nothing ||
             (state_priority !== nothing &&
-             any(v -> is_dummy_candidate(structure, v) && extended_sp(v) >= priority_threshold, 1:ndsts(graph))))
-        sp = state_priority === nothing ? (_ -> 0) : extended_sp
+             any(v -> is_dummy_candidate(structure, v) && int_sp(v) >= priority_threshold, 1:ndsts(graph))))
+        sp = state_priority === nothing ? (_ -> 0) : int_sp
         dummy_derivatives, var_dummy_scc, var_state_priority =
             priority_dummy_derivatives!(structure, var_eq_matching, jac, sp, cranks)
         return finish_dummy_derivatives(structure, dummy_derivatives, var_dummy_scc,
@@ -510,7 +531,7 @@ function priority_dummy_derivatives!(structure::SystemStructure, var_eq_matching
     eqcolor = falses(neqs)
     eqs_set = BitSet()
     vars = Int[]
-    p = Vector{Base.promote_op(sp, Int)}()
+    p = Vector{Int}()
     perm = Int[]
     chosen = Int[]
     chosen_set = BitSet()
@@ -524,7 +545,7 @@ function priority_dummy_derivatives!(structure::SystemStructure, var_eq_matching
         sort!(unique!(vars))
         isempty(eqs) && continue
         empty!(p)
-        append!(p, (sp(v) for v in vars))
+        append!(p, Iterators.map(sp, vars))
         resize!(perm, length(vars))
         # Sort indices directly instead of allocating orders, tuples and zip arrays.
         sortperm!(perm, eachindex(vars); by = i ->
