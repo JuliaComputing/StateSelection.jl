@@ -69,10 +69,19 @@ end
     # the singleton SCCs of the matching must merge into one block
     var_eq_matching = make_matching()
     sccs = StateSelection.find_var_sccs(structure.graph, var_eq_matching)
-    merged = StateSelection.merge_dummy_derivative_blocks(structure, var_eq_matching, sccs)
+    # `merge_dummy_derivative_blocks` receives the priority of the derivative chain
+    chain_priority_x = v -> v in (1, 2, 3) ? 100.0 : 0.0
+    merged = StateSelection.merge_dummy_derivative_blocks(
+        structure, var_eq_matching, sccs; state_priority = chain_priority_x)
     blocks = [b for b in merged if 3 in b || 6 in b]
     @test length(blocks) == 1
     @test 3 in blocks[1] && 6 in blocks[1]
+
+    # with equal priorities, or without priorities, the SCCs are kept separate
+    @test StateSelection.merge_dummy_derivative_blocks(
+        structure, var_eq_matching, sccs; state_priority = v -> 1.0) === sccs
+    @test StateSelection.merge_dummy_derivative_blocks(
+        structure, var_eq_matching, sccs) === sccs
 
     # end-to-end: selection must demote the low-priority chain (D(y), D²(y)),
     # keeping the priority-100 chain of x as states
@@ -87,6 +96,15 @@ end
         structure, make_matching(), nothing, state_priority_y, Val(false);
         tearing_alg = DummySetProbe())
     @test dummys2 == BitSet([2, 3])
+
+    # with equal priorities, the selection is the one obtained without priorities
+    dummys_nopriority, _ = StateSelection.dummy_derivative_graph!(
+        structure, make_matching(), nothing, nothing, Val(false);
+        tearing_alg = DummySetProbe())
+    dummys_equal, _ = StateSelection.dummy_derivative_graph!(
+        structure, make_matching(), nothing, v -> 0.0, Val(false);
+        tearing_alg = DummySetProbe())
+    @test dummys_equal == dummys_nopriority
 end
 
 @testset "Jacobian columns follow the priority permutation (#102)" begin
