@@ -41,58 +41,11 @@ function substitute_derivatives_algevars!(
     inputs = MTKBase.get_inputs(sys)
     if !isempty(inputs) && iv !== nothing
         input_rules = Dict{SymbolicT, SymbolicT}()
-        # The generated names must differ from the names of the variables, parameters
-        # (among them the inputs) and observed variables of the system. The elements of an
-        # array share one name.
-        taken = Set{Symbol}()
-        function add_name!(v)
-            # Derivatives are named by `diff2term` below; other operators have no name
-            SU.iscall(v) && SU.operation(v) isa SU.Operator && return
-            push!(taken, MTKBase.getname(v))
-        end
-        foreach(add_name!, fullvars)
-        foreach(add_name!, MTKBase.parameters(sys))
-        for eq in Iterators.flatten((observed(sys), ts.additional_observed))
-            add_name!(eq.lhs)
-        end
-        # The names of the dummy derivatives that are generated below
-        dummy_name(v) = MTKBase.getname(MTKBase.diff2term_with_unit(v, iv))
-        for v in fullvars
-            SU.iscall(v) && SU.operation(v) isa Differential || continue
-            is_input_derivative(v, inputs) || push!(taken, dummy_name(v))
-        end
-        # Whether `x_t` renamed to `n` and the names of its derivatives up to `order` are free
-        function isfree(x_t, n, order)
-            n in taken && return false
-            y = n == MTKBase.getname(x_t) ? x_t : Symbolics.rename(x_t, n)
-            for _ in 1:order
-                y = MTKBase.diff2term_with_unit(D(y), iv)
-                MTKBase.getname(y) in taken && return false
-            end
-            return true
-        end
-        chosen = Dict{Symbol, Symbol}()
         for var in 1:length(fullvars)
             diff_to_var[var] === nothing || continue
             dd = fullvars[var]
             is_input_derivative(dd, inputs) || continue
             x_t = MTKBase.diff2term_with_unit(dd, iv)
-            name = MTKBase.getname(x_t)
-            order = 0
-            dx = var
-            while (dx = var_to_diff[dx]) !== nothing
-                order += 1
-            end
-            newname = get!(chosen, name) do
-                _can_rename(x_t) || return name
-                n = name
-                while !isfree(x_t, n, order)
-                    n = Symbol(:_, n)
-                end
-                push!(taken, n)
-                n
-            end
-            newname == name || (x_t = Symbolics.rename(x_t, newname))
             input_rules[dd] = x_t
             # The derivative of an element of an array-valued input is an element of the
             # renamed array, which also replaces the derivative of the whole array.
@@ -969,10 +922,6 @@ function _is_identically_zero(ex)
     val isa Number && isfinite(val) && !iszero(val) && return false
     return SU._iszero(Symbolics.unwrap(Symbolics.expand(ex)))
 end
-
-# Whether `Symbolics.rename` applies to `x`, a variable, a called variable or an element.
-_can_rename(x) = SU.issym(x) || SU.iscall(x) && (SU.operation(x) === getindex ?
-    _can_rename(SU.arguments(x)[1]) : SU.issym(SU.operation(x)))
 
 """
     $TYPEDSIGNATURES
