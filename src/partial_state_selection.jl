@@ -221,10 +221,10 @@ along a differentiated equation only if `state_priority`, a function of the inde
 variable, assigns different priorities to the candidate the equation is matched to and
 to the candidate of the other SCC. If the priorities are equal, or `state_priority` is
 `nothing`, the merge cannot increase the total priority of the kept states, and the SCCs
-are kept separate, so that the selection is the same as without the merge. The merges
-along the lower-order derivatives of candidates, which are made if `known_derivatives`, the
-derivatives of known quantities, is not empty, are required for the selection and are
-made regardless of the priorities.
+are kept separate, so that the selection is the same as without the merge. If
+`known_derivatives`, the derivatives of known quantities, is not empty, the SCCs are merged
+regardless of the priorities: equations that constrain known quantities can require the
+dummy derivative of a differentiated equation to be selected in another SCC.
 
 Returns the merged list of variable blocks; SCCs without coupling are returned
 unchanged (in particular the result is `===` the input when nothing merges).
@@ -249,17 +249,12 @@ function merge_dummy_derivative_blocks(
     # derivatives of the candidates of another SCC, e.g. `D(q) ~ D(x)` obtained from
     # `x ~ q` with the input `q`, in which `D(q)` is not a candidate. Its dummy derivative
     # is selected among those lower-order derivatives, so the SCCs are merged as well.
-    # These merges are required for the selection and do not depend on the priorities.
-    lower_order = BitSet()
     if !isempty(known_derivatives)
         for (i, vars) in enumerate(var_sccs), var in vars
             scc_of_candidate[var] == i || continue
             v = diff_to_var[var]
             while v !== nothing && is_dummy_candidate(structure, diff_to_var, v)
-                if scc_of_candidate[v] == 0
-                    scc_of_candidate[v] = i
-                    push!(lower_order, v)
-                end
+                scc_of_candidate[v] == 0 && (scc_of_candidate[v] = i)
                 v = diff_to_var[v]
             end
         end
@@ -283,7 +278,7 @@ function merge_dummy_derivative_blocks(
         for var2 in 𝑠neighbors(graph, eq)
             j = scc_of_candidate[var2]
             (j == 0 || j == i) && continue
-            if !(var2 in lower_order)
+            if isempty(known_derivatives)
                 (state_priority === nothing ||
                  state_priority(var) == state_priority(var2)) && continue
             end
