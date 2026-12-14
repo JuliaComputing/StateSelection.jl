@@ -252,12 +252,18 @@ function merge_dummy_derivative_blocks(
     # derivatives of the candidates of another SCC, e.g. `D(q) ~ D(x)` obtained from
     # `x ~ q` with the input `q`, in which `D(q)` is not a candidate. Its dummy derivative
     # is selected among those lower-order derivatives, so the SCCs are merged as well.
+    # Only equations incident to a known derivative couple SCCs through lower-order
+    # derivatives.
+    lower_order = BitSet()
     if !isempty(known_derivatives)
         for (i, vars) in enumerate(var_sccs), var in vars
             scc_of_candidate[var] == i || continue
             v = diff_to_var[var]
             while v !== nothing && is_dummy_candidate(structure, diff_to_var, v)
-                scc_of_candidate[v] == 0 && (scc_of_candidate[v] = i)
+                if scc_of_candidate[v] == 0
+                    scc_of_candidate[v] = i
+                    push!(lower_order, v)
+                end
                 v = diff_to_var[v]
             end
         end
@@ -278,9 +284,12 @@ function merge_dummy_derivative_blocks(
         eq = var_eq_matching[var]
         eq isa Int || continue
         diff_to_eq[eq] === nothing && continue
+        known_eq = !isempty(known_derivatives) &&
+                   any(in(known_derivatives), 𝑠neighbors(graph, eq))
         for var2 in 𝑠neighbors(graph, eq)
             j = scc_of_candidate[var2]
             (j == 0 || j == i) && continue
+            !known_eq && var2 in lower_order && continue
             ri = root(i)
             rj = root(j)
             ri == rj && continue
@@ -314,12 +323,16 @@ function merge_dummy_derivative_blocks(
             pmax[r] = Inf
         end
     end
+    nsccs = zeros(Int, length(var_sccs))
+    for i in eachindex(var_sccs)
+        nsccs[root(i)] += 1
+    end
     merged_any = false
     blocks = Vector{Int}[]
     block_of_root = Dict{Int, Int}()
     for (i, vars) in enumerate(var_sccs)
         r = root(i)
-        if pmin[r] < pmax[r]
+        if pmin[r] < pmax[r] && nsccs[r] > 1
             merged_any = true
             k = get!(block_of_root, r) do
                 push!(blocks, Int[])
