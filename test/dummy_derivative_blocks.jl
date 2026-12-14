@@ -3,6 +3,7 @@
 
 using BipartiteGraphs
 import Graphs: add_edge!
+import LinearAlgebra
 
 struct DDBlockTestStructure <: StateSelection.SystemStructure
     graph::BipartiteGraph{Int, Nothing}
@@ -147,4 +148,62 @@ end
         structure, var_eq_matching, jac, state_priority, Val(false);
         tearing_alg = DummySetProbe())
     @test dummys == BitSet([2, 6])
+end
+
+# Coordinates occupy 1:n and their first derivatives n+1:2n. The equations are A q = 0,
+# their derivatives A D(q) = 0, and a dynamics equation matched to D(q[n]); D(q[j]) is
+# matched to the derivative of row j of A. With `input = true`, a disconnected equation
+# determines the derivative of a known quantity, variable 2n + 1. Returns the coordinates
+# whose derivatives are demoted.
+function alias_rows_selection(A, priorities; exact = true, input = false)
+    r, n = size(A)
+    edges = Tuple{Int, Int}[]
+    for j in 1:n, i in 1:r
+        iszero(A[i, j]) && continue
+        push!(edges, (i, j), (r + i, n + j))
+    end
+    push!(edges, (2r + 1, 2n))
+    input && push!(edges, (2r + 2, 2n + 1))
+    structure = ddblock_structure(2r + 1 + input, 2n + input, edges,
+        [i => i + n for i in 1:n], [i => r + i for i in 1:r])
+    m = Matching(2n + input)
+    for j in 1:n
+        m[n + j] = r + j
+    end
+    input && (m[2n + 1] = 2r + 2)
+    matching = complete(m, 2r + 1 + input)
+    jac = exact ? ((eqs, vars) -> A[eqs .- r, vars .- n]) : nothing
+    state_priority = priorities === nothing ? nothing : i -> priorities[mod1(i, n)]
+    kw = input ? (; known_derivatives = BitSet([2n + 1]), has_known_variables = true) : (;)
+    dummys, _ = StateSelection.dummy_derivative_graph!(structure, matching, jac,
+        state_priority, Val(false); tearing_alg = DummySetProbe(), kw...)
+    return sort!(collect(dummys) .- n)
+end
+
+@testset "components of dummy-derivative blocks are merged as a whole" begin
+    # x' - y' = 0 matched to x', y' - z' = 0 matched to y': the chain is one component.
+    # With the priority on x, its derivative is kept although the second equation couples
+    # two candidates of equal priority.
+    A = [1 -1 0; 0 1 -1]
+    for exact in (false, true)
+        @test alias_rows_selection(A, [10, 0, 0]; exact) == [2, 3]
+    end
+    # With equal priorities, the selection is the one of the separate SCCs.
+    @test alias_rows_selection(A, [1, 1, 1]) == alias_rows_selection(A, nothing)
+
+    # Merging a part of a component can select a singular set of dummy derivatives: the
+    # columns of the Jacobian of the selected derivatives must be nonsingular.
+    B = [1 1 2 1; 0 1 1 0; 0 0 1 1]
+    for priorities in ([10, 10, 10, 0], nothing)
+        cols = alias_rows_selection(B, priorities)
+        @test length(cols) == 3
+        @test !iszero(LinearAlgebra.det(Rational{Int}.(B[:, cols])))
+    end
+
+    # A derivative of a known quantity in a disconnected subsystem does not change the
+    # selection in the other components.
+    for (M, priorities) in (([1 -1], [0, 0]), (A, [10, 0, 0]), (A, nothing))
+        @test alias_rows_selection(M, priorities; input = true) ==
+              alias_rows_selection(M, priorities)
+    end
 end
