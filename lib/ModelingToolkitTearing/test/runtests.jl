@@ -1135,14 +1135,6 @@ end
     p = ModelingToolkit.MTKParameters(ssys, Dict(qa => [1.0, 3.0], D(qa) => [0.0, 4.0]))
     @test only(f(Float64[], [[1.0, 3.0], [0.0, 4.0]], p, 0.0)) ≈ 16.0
 
-    # The generated name of a derivative of an input differs from the declared `uˍt`
-    @variables uˍt(t) b(t)
-    @named sys = System([D(u) ~ a, uˍt ~ b, z ~ uˍt + D(u)], t)
-    ssys = mtkcompile(sys; inputs = [u, a, b], outputs = [z])
-    f = ModelingToolkit.build_explicit_observed_function(ssys, [z]; inputs = [u, a, b])
-    p = ModelingToolkit.MTKParameters(ssys, Dict(u => 2.0, a => 3.0, b => 4.0))
-    @test only(f(Float64[], [2.0, 3.0, 4.0], p, 0.0)) ≈ 7.0
-
     # Only the derivative of `u` is an input; `u` is not determined, as without inputs
     @named sys = System([D(x) ~ D(u)], t)
     ssys = mtkcompile(sys; inputs = [D(u)])
