@@ -277,12 +277,16 @@ function merge_dummy_derivative_blocks(
         pmin[r] = min(pmin[r], p)
         pmax[r] = max(pmax[r], p)
     end
+    nsccs = zeros(Int, length(var_sccs))
+    for i in eachindex(var_sccs)
+        nsccs[root(i)] += 1
+    end
     merged_any = false
     blocks = Vector{Int}[]
     block_of_root = Dict{Int, Int}()
     for (i, vars) in enumerate(var_sccs)
         r = root(i)
-        if pmin[r] < pmax[r]
+        if pmin[r] < pmax[r] && nsccs[r] > 1
             merged_any = true
             k = get!(block_of_root, r) do
                 push!(blocks, Int[])
