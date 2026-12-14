@@ -216,12 +216,23 @@ merged block restores the full selection freedom of the subproblem, and the
 priority-sorted greedy selection inside `dummy_derivative_graph!` then maximizes the
 total priority of the kept states.
 
+The merge serves the priorities of the candidates only. Two SCCs are therefore merged
+along a differentiated equation only if `state_priority`, a function of the index of a
+variable, assigns different priorities to the candidate the equation is matched to and
+to the candidate of the other SCC. If the priorities are equal, or `state_priority` is
+`nothing`, the merge cannot increase the total priority of the kept states, and the SCCs
+are kept separate, so that the selection is the same as without the merge. The merges
+along the lower-order derivatives of candidates, which are made if `known_derivatives`, the
+derivatives of known quantities, is not empty, are required for the selection and are
+made regardless of the priorities.
+
 Returns the merged list of variable blocks; SCCs without coupling are returned
 unchanged (in particular the result is `===` the input when nothing merges).
 """
 function merge_dummy_derivative_blocks(
         structure::SystemStructure, var_eq_matching, var_sccs::Vector{Vector{Int}},
-        known_derivatives::BitSet = BitSet())
+        known_derivatives::BitSet = BitSet(); state_priority = nothing)
+    state_priority === nothing && isempty(known_derivatives) && return var_sccs
     (; eq_to_diff, var_to_diff, graph) = structure
     diff_to_eq = invview(eq_to_diff)
     diff_to_var = invview(var_to_diff)
@@ -238,12 +249,17 @@ function merge_dummy_derivative_blocks(
     # derivatives of the candidates of another SCC, e.g. `D(q) ~ D(x)` obtained from
     # `x ~ q` with the input `q`, in which `D(q)` is not a candidate. Its dummy derivative
     # is selected among those lower-order derivatives, so the SCCs are merged as well.
+    # These merges are required for the selection and do not depend on the priorities.
+    lower_order = BitSet()
     if !isempty(known_derivatives)
         for (i, vars) in enumerate(var_sccs), var in vars
             scc_of_candidate[var] == i || continue
             v = diff_to_var[var]
             while v !== nothing && is_dummy_candidate(structure, diff_to_var, v)
-                scc_of_candidate[v] == 0 && (scc_of_candidate[v] = i)
+                if scc_of_candidate[v] == 0
+                    scc_of_candidate[v] = i
+                    push!(lower_order, v)
+                end
                 v = diff_to_var[v]
             end
         end
@@ -267,6 +283,10 @@ function merge_dummy_derivative_blocks(
         for var2 in 𝑠neighbors(graph, eq)
             j = scc_of_candidate[var2]
             (j == 0 || j == i) && continue
+            if !(var2 in lower_order)
+                (state_priority === nothing ||
+                 state_priority(var) == state_priority(var2)) && continue
+            end
             ri = root(i)
             rj = root(j)
             ri == rj && continue
@@ -346,7 +366,8 @@ function dummy_derivative_graph!(
 
     var_sccs = find_var_sccs(graph, var_eq_matching)
     var_sccs = merge_dummy_derivative_blocks(
-        structure, var_eq_matching, var_sccs, known_derivatives)
+        structure, var_eq_matching, var_sccs, known_derivatives;
+        state_priority = state_priority === nothing ? nothing : extended_sp)
     var_perm = Int[]
     var_dummy_scc = Vector{Int}[]
     var_state_priority = Vector{Float64}[]
