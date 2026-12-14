@@ -216,15 +216,18 @@ merged block restores the full selection freedom of the subproblem, and the
 priority-sorted greedy selection inside `dummy_derivative_graph!` then maximizes the
 total priority of the kept states.
 
-The merge serves the priorities of the candidates only. Two SCCs are therefore merged
-along a differentiated equation only if `state_priority`, a function of the index of a
-variable, assigns different priorities to the candidate the equation is matched to and
-to the candidate of the other SCC. If the priorities are equal, or `state_priority` is
-`nothing`, the merge cannot increase the total priority of the kept states, and the SCCs
-are kept separate, so that the selection is the same as without the merge. If
-`known_derivatives`, the derivatives of known quantities, is not empty, the SCCs are merged
-regardless of the priorities: equations that constrain known quantities can require the
-dummy derivative of a differentiated equation to be selected in another SCC.
+The merge serves the priorities of the candidates only. The SCCs are therefore grouped
+into the components connected by such equations, and a component is merged into one block
+only if `state_priority`, a function of the index of a variable, assigns different
+priorities to its candidates. If all candidates of a component have the same priority, or
+`state_priority` is `nothing`, all its SCCs are kept separate, so that the selection is the
+same as without the merge. A component is never merged in part: within the SCCs of the
+matching, the selection of each SCC is independent of the others, which is not the case for
+an arbitrary partition of a component. A component that contains one of
+`known_derivatives`, the derivatives of known quantities, or whose equations are incident
+to one, is merged regardless of the priorities: equations that constrain known quantities
+can require the dummy derivative of a differentiated equation to be selected in another
+SCC of the component.
 
 Returns the merged list of variable blocks; SCCs without coupling are returned
 unchanged (in particular the result is `===` the input when nothing merges).
@@ -278,10 +281,6 @@ function merge_dummy_derivative_blocks(
         for var2 in 𝑠neighbors(graph, eq)
             j = scc_of_candidate[var2]
             (j == 0 || j == i) && continue
-            if isempty(known_derivatives)
-                (state_priority === nothing ||
-                 state_priority(var) == state_priority(var2)) && continue
-            end
             ri = root(i)
             rj = root(j)
             ri == rj && continue
@@ -293,18 +292,46 @@ function merge_dummy_derivative_blocks(
     end
     merged_any || return var_sccs
 
-    buckets = Dict{Int, Vector{Int}}()
-    order = Int[]
+    # A component is merged only if the priorities of its candidates differ or if it
+    # involves a derivative of a known quantity.
+    pmin = fill(Inf, length(var_sccs))
+    pmax = fill(-Inf, length(var_sccs))
+    if state_priority !== nothing
+        for (i, vars) in enumerate(var_sccs), var in vars
+            scc_of_candidate[var] == i || continue
+            r = root(i)
+            p = state_priority(var)
+            pmin[r] = min(pmin[r], p)
+            pmax[r] = max(pmax[r], p)
+        end
+    end
+    for (i, vars) in enumerate(var_sccs), var in vars
+        r = root(i)
+        eq = var_eq_matching[var]
+        if var in known_derivatives ||
+           (eq isa Int && any(in(known_derivatives), 𝑠neighbors(graph, eq)))
+            pmin[r] = -Inf
+            pmax[r] = Inf
+        end
+    end
+    merged_any = false
+    blocks = Vector{Int}[]
+    block_of_root = Dict{Int, Int}()
     for (i, vars) in enumerate(var_sccs)
         r = root(i)
-        b = get!(buckets, r) do
-            push!(order, r)
-            Int[]
+        if pmin[r] < pmax[r]
+            merged_any = true
+            k = get!(block_of_root, r) do
+                push!(blocks, Int[])
+                length(blocks)
+            end
+            append!(blocks[k], vars)
+        else
+            push!(blocks, vars)
         end
-        append!(b, vars)
     end
-    sort!(order)
-    return [buckets[r] for r in order]
+    merged_any || return var_sccs
+    return blocks
 end
 
 # `J` if all its entries are integers representable as `Int8`, converted to `Int`, else
