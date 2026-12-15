@@ -94,7 +94,7 @@ function StateSelection.eq_derivative!(ts::TearingState, ieq::Int; kwargs...)
     eq = equations(ts)[ieq]
     eq = Symbolics.COMMON_ZERO ~ substitute(
         Symbolics.derivative(
-            equation_residual(eq), MTKBase.get_iv(sys); throw_no_derivative = true), ts.param_derivative_map)
+            Symbolics.scalarize(equation_residual(eq)), MTKBase.get_iv(sys); throw_no_derivative = true), ts.param_derivative_map)
 
     vs = Set{SymbolicT}()
     SU.search_variables!(vs, eq.rhs)

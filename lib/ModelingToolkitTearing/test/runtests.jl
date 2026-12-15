@@ -1035,6 +1035,17 @@ clock_record_nested_fn(n::ClockRecordNested) = n.x
     end
 end
 
+@testset "Index reduction differentiates an element of an array expression" begin
+    # `(A * x)[1]` stays an index into an array expression after the equations are
+    # scalarized, and it has to be differentiated to reduce the index of this system.
+    @variables x(t)[1:2] y(t)
+    @parameters A[1:2, 1:2]
+    @named sys = System([D(x[1]) ~ y, D(x[2]) ~ -x[2], (A * x)[1] ~ sin(t)], t)
+    sys = mtkcompile(sys)
+    @test issetequal(unknowns(sys), [x[2]])
+    @test any(eq -> isequal(eq.lhs, unwrap(y)), observed(sys))
+end
+
 @enum NoResidualMode NoResidualOff NoResidualOn
 no_residual_pick(x) = x > 0.5 ? NoResidualOn : NoResidualOff
 no_residual_value(m::NoResidualMode) = Float64(Int(m))
