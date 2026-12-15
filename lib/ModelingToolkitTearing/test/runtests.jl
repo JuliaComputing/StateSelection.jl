@@ -1074,3 +1074,33 @@ no_residual_value(m::NoResidualMode) = Float64(Int(m))
         @test_throws MTKTearing.NoResidualEquationError mtkcompile(sys)
     end
 end
+
+@testset "Preferred coordinates at different derivative orders" begin
+    function preferred_floating_pendulum(;extension=0)
+        @variables x0(t) y0(t) x(t) y(t) u0(t) v0(t) u(t) v(t) lambda(t)
+        @variables theta(t) [state_priority=4] omega(t) [state_priority=4]
+        @variables j(t)
+        @variables X(t) [state_priority=1000] Y(t) [state_priority=1000]
+        @variables U(t) [state_priority=1000] V(t) [state_priority=1000]
+        @parameters L=1.0 m=2.0 M=3.0 g=9.81 c=0.2
+        eqs=[D(x0)~u0,D(y0)~v0,D(x)~u,D(y)~v,D(theta)~omega,
+             M*D(u0)~lambda*(x-x0),M*D(v0)~lambda*(y-y0)-M*g,
+             m*D(u)~-lambda*(x-x0),m*D(v)~-lambda*(y-y0)-m*g,
+             x~x0+L*sin(theta),y~y0-L*cos(theta),
+             X~x0-c,Y~y0-c,U~D(X),V~D(Y),j~D(lambda)]
+        raw=System(eqs,t;name=:floating,state_priorities=[x0=>-1,y0=>-1,u0=>-1,v0=>-1])
+        kw=extension==0 ? (;) : (;preferred_states_extension_passes=extension)
+        sys=mtkcompile(raw;preferred_states_threshold=1000,kw...)
+        mm=ModelingToolkit.ModelingToolkitBase.calculate_massmatrix(sys)
+        states=unknowns(sys)[findall(!iszero,diag(mm))]
+        (;raw,sys,states,X,Y,U,V,theta,omega)
+    end
+    baseline=preferred_floating_pendulum()
+    extended=preferred_floating_pendulum(extension=1)
+    preferred(s)=[s.X,s.Y,s.U,s.V]
+    selected(s,v)=any(isequal(Symbolics.unwrap(v)),s.states)
+    @test !all(v->selected(baseline,v),preferred(baseline))
+    @test all(v->selected(extended,v),preferred(extended))
+    @test length(extended.states)==length(baseline.states)==6
+    @test_throws ArgumentError preferred_floating_pendulum(extension=-1)
+end

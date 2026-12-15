@@ -184,6 +184,12 @@ Other keyword arguments are forwarded to [`find_solvables!`](@ref) and [`panteli
 Keyword arguments:
 - `state_priority`: a function taking the index of a variable and returning its priority.
   Higher priority variables are more likely to be chosen as states.
+- `preferred_states_extension_passes`: nonnegative number of extra attempts after the
+  initial selection (default `0`). With `preferred_states_threshold`, each attempt extends
+  the derivative chain of every unselected preferred root by one order and repeats index
+  reduction and selection. This allows preferred coordinates in lower-order square blocks
+  to compete with equivalent native coordinates at higher derivative orders. The bounded
+  opt-in does not guarantee selection of dependent or otherwise inadmissible coordinates.
 - `preferred_states_threshold`: opt-in, defaults to `nothing` (no change). When set to a
   number `k` (and `state_priority` is given), every variable with priority `>= k` that is
   never differentiated gets a derivative before index reduction (see
@@ -195,7 +201,9 @@ Keyword arguments:
 """
 function dummy_derivative_graph!(state::TransformationState, jac = nothing;
         state_priority = nothing, log = Val(false),
-        preferred_states_threshold = nothing, kwargs...)
+        preferred_states_threshold = nothing,
+        preferred_states_extension_passes::Int = 0, kwargs...)
+    preferred_states_extension_passes >= 0 || throw(ArgumentError("preferred_states_extension_passes must be nonnegative"))
     state.structure.solvable_graph === nothing && find_solvables!(state; kwargs...)
     complete!(state.structure)
     present_vars = ()
@@ -206,9 +214,49 @@ function dummy_derivative_graph!(state::TransformationState, jac = nothing;
     var_eq_matching = complete(pantelides!(state; present_vars, kwargs...))
     # NOTE: `get_mm` must be queried after `pantelides!`, which extends the
     # linear subsystem matrix with differentiated rows (`eq_derivative!`).
-    dummy_derivative_graph!(
+    if preferred_states_threshold !== nothing && state_priority !== nothing
+        for _ in 1:preferred_states_extension_passes
+            # Tearing can rewrite integer-linear SCCs in both the graph and mm.
+            # Preview on copies: further differentiation must see the original
+            # symbolic equations and matching incidence, not tentative rewrites.
+            preview, _ = dummy_derivative_graph!(
+                deepcopy(state.structure), var_eq_matching, jac, state_priority, log;
+                mm = deepcopy(get_mm(state)), priority_blocks = true)
+            added = extend_unselected_preferred!(
+                state, preview.var_eq_matching, state_priority, preferred_states_threshold)
+            isempty(added) && break
+            present_vars = BitSet(state.structure.var_to_diff[v] for v in added)
+            var_eq_matching = complete(pantelides!(state; present_vars, kwargs...))
+        end
+    end
+    return dummy_derivative_graph!(
         state.structure, var_eq_matching, jac, state_priority, log; mm = get_mm(state),
         priority_blocks = preferred_states_threshold !== nothing)
+end
+
+# A preferred coordinate can remain in a square, lower-order block while
+# equivalent native coordinates compete at a higher derivative order. Extend
+# only unselected preferred roots, then repeat index reduction so their
+# differentiated constraints reach the same candidate block. This is opt-in
+# and bounded: priorities cannot make dependent coordinates independent.
+function extend_unselected_preferred!(state, matching, state_priority, threshold)
+    (; var_to_diff, graph) = state.structure
+    diff_to_var = invview(var_to_diff)
+    added = Int[]
+    is_only_discrete(state.structure) && return added
+    for var in 1:ndsts(graph)
+        diff_to_var[var] === nothing || continue
+        matching[var] isa SelectedState && continue
+        is_present(state.structure, var) || continue
+        state_priority(var) >= threshold || continue
+        top = var
+        while var_to_diff[top] !== nothing
+            top = var_to_diff[top]
+        end
+        var_derivative!(state, top)
+        push!(added, top)
+    end
+    return added
 end
 
 """
