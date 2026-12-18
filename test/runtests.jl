@@ -6,6 +6,7 @@ using Test
 include("bareiss.jl")
 include("carpanzano_tearing.jl")
 include("dummy_derivative_blocks.jl")
+include("state_priority_selection.jl")
 
 @testset "`get_new_mm`" begin
     mm = SSel.CLIL.SparseMatrixCLIL(
