@@ -1,4 +1,6 @@
 using Test
+using OrdinaryDiffEqRosenbrock
+import SciMLBase
 using ModelingToolkitTearing
 import ModelingToolkitTearing as MTKTearing
 using ModelingToolkit
@@ -1173,5 +1175,96 @@ end
     sv = 0.7
     A = [sin(sv) cos(sv)+2; cos(sv)+2 sin(sv)]
     @test f([sv], p, 0.0) ≈ A \ [1.0, 2.0]
+end
 
+# Adapted from the tests of JuliaComputing/StateSelection.jl#191.
+differential_unknowns(csys) = Set(u for (u, eq) in zip(unknowns(csys), equations(csys))
+                                  if ModelingToolkit.isdiffeq(eq))
+
+@testset "State priorities do not force additional differentiation" begin
+    # `vB` has no derivative in the Pantelides prolongation. A priority must not add a
+    # derivative only to make that algebraic variable a candidate.
+    @variables s(t) v(t) a(t) sB(t) [state_priority = 50] vB(t) [state_priority = 50]
+    @parameters c = 1.0 k = 2.0
+    eqs = [D(s) ~ v, D(v) ~ a, a ~ -k * s, sB ~ s - c, vB ~ D(sB)]
+    @named sys = System(eqs, t)
+    for symbolic in (false, true)
+        compiled = mtkcompile(sys; allow_symbolic = symbolic)
+        states = differential_unknowns(compiled)
+        @test length(states) == 2
+        @test vB ∉ states
+        prob = ODEProblem(compiled, [s => 1.0, v => 0.0, a => -2.0, sB => 0.0, vB => 0.0],
+            (0.0, 0.1))
+        sol = solve(prob, Rodas5P(); abstol = 1e-9, reltol = 1e-9, saveat = 0.01,
+            initializealg = SciMLBase.CheckInit())
+        @test SciMLBase.successful_retcode(sol)
+        @test sol[s] ≈ cos.(sqrt(2) .* sol.t) atol = 1e-7
+        @test sol[sB] ≈ sol[s] .- 1 atol = 1e-7
+    end
+end
+
+@testset "State priorities do not select variables of non-invertible coordinate maps" begin
+    @variables x(t) v(t) y(t) [state_priority = 50]
+    @testset "Constant branch of a piecewise coordinate" begin
+        @named sys = System([D(x) ~ 1, y ~ ifelse(x > 0.5, x, 0.5)], t)
+        compiled = mtkcompile(sys; allow_symbolic = true)
+        @test issetequal(differential_unknowns(compiled), [x])
+        prob = ODEProblem(compiled, [x => 0.0, y => 0.5], (0.0, 1.0))
+        sol = solve(prob, Rodas5P(); abstol = 1e-10, reltol = 1e-10, saveat = 0.01,
+            initializealg = SciMLBase.CheckInit())
+        @test SciMLBase.successful_retcode(sol)
+        @test sol[x] ≈ sol.t atol = 1e-8
+        @test sol[y] ≈ max.(sol.t, 0.5) atol = 1e-8
+    end
+    @testset "Oscillator observed through a squared coordinate" begin
+        @named sys = System([D(x) ~ v, D(v) ~ -x, y ~ x^2], t)
+        compiled = mtkcompile(sys; allow_symbolic = true)
+        @test issetequal(differential_unknowns(compiled), [x, v])
+        prob = ODEProblem(compiled, [x => 1.0, v => 0.0, y => 1.0], (0.0, 2.0))
+        # The saved time points include the zero of the derivative of y with respect to x.
+        sol = solve(prob, Rodas5P(); abstol = 1e-10, reltol = 1e-10,
+            saveat = sort!(unique!([collect(0.0:0.01:2.0); pi / 2])),
+            initializealg = SciMLBase.CheckInit())
+        @test SciMLBase.successful_retcode(sol)
+        @test sol.t[end] == 2.0
+        @test sol[x] ≈ cos.(sol.t) atol = 1e-8
+        @test sol[y] ≈ cos.(sol.t) .^ 2 atol = 1e-8
+    end
+end
+
+@testset "Equal state priorities preserve the Cartesian pendulum" begin
+    @variables x(t) y(t) z(t) w(t) T(t)
+    @parameters g = 9.81 L = 1.0
+    eqs = [D(x) ~ z, D(y) ~ w, D(z) ~ T * x, D(w) ~ T * y - g, x^2 + y^2 ~ L^2]
+    @named sys = System(eqs, t)
+    # The structural pass is compared before reassembly, so that equal sizes of the
+    # compiled systems cannot hide additional differentiation.
+    # `mtkcompile` always passes a priority function, so the baseline is the selection
+    # with priority zero for all variables.
+    baseline_ts = TearingState(sys)
+    baseline_result, _ = StateSelection.dummy_derivative_graph!(baseline_ts;
+        state_priority = _ -> 0)
+    for priority in (nothing, 1, 50)
+        ts = TearingState(sys)
+        result, _ = StateSelection.dummy_derivative_graph!(ts;
+            state_priority = priority === nothing ? nothing : _ -> priority)
+        @test isequal(collect(ts.structure.eq_to_diff), collect(baseline_ts.structure.eq_to_diff))
+        @test isequal(collect(ts.structure.var_to_diff), collect(baseline_ts.structure.var_to_diff))
+        @test count(x -> x isa StateSelection.SelectedState, result.var_eq_matching) == 2
+        priority === nothing && continue
+        @test isequal(collect(result.var_eq_matching), collect(baseline_result.var_eq_matching))
+    end
+end
+
+@testset "A state priority selects the state variable among coupled candidates" begin
+    @variables x(t) y(t) [state_priority = 50] w(t)
+    @named sys = System([D(x) ~ -x, x^3 + y ~ 0, D(y) ~ w], t)
+    compiled = mtkcompile(sys)
+    @test issetequal(differential_unknowns(compiled), [y])
+    prob = ODEProblem(compiled, [x => 1.0, y => -1.0, w => 3.0], (0.0, 0.1))
+    sol = solve(prob, Rodas5P(); abstol = 1e-10, reltol = 1e-10, saveat = 0.01,
+        initializealg = SciMLBase.CheckInit())
+    @test SciMLBase.successful_retcode(sol)
+    @test sol[x] ≈ exp.(-sol.t) atol = 1e-8
+    @test sol[y] ≈ -exp.(-3 .* sol.t) atol = 1e-8
 end
