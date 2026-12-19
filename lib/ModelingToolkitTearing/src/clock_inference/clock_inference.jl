@@ -211,6 +211,16 @@ function (ivc::InferVariableClosure)(var::SymbolicT)
         arrv, isarr = MTKBase.split_indexed_var(var)
         d = get_time_domain(arrv)
     end
+    if d === nothing
+        # A clock is declared on a variable, not copied onto the things projected out of
+        # it, so a projection reads it off the variable it came from - exactly as an array
+        # element reads it off the array just above. Field accesses have to be walked
+        # through as well as indices to get there, which `split_indexed_var` does not do.
+        recv, isprojection = record_declared_root(var)
+        if isprojection
+            d = get_time_domain(recv)
+        end
+    end
     if is_concrete_time_domain(d)::Bool
         push!(hyperedge, ClockVertex.Clock(d))
     elseif d isa InferredTimeDomain
@@ -277,7 +287,8 @@ function (ivc::InferVariableClosure)(var::SymbolicT)
             nested_ivc(v)
         end
 
-        if !SU.isconst(arg)
+        # A time-invariant parameter has no clock and may be read on any clock.
+        if !SU.isconst(arg) && !is_time_invariant_parameter(arg)
             push!(arg_hyperedge, ClockVertex.Expression(arg))
         end
         # NOTE: Ensure all branches here add `arg_hyperedge` to the inference graph. It
@@ -362,6 +373,67 @@ function (iec::InferEquationClosure)(ieq::Int, eq::Equation, is_initialization_e
 end
 
 """
+    $TYPEDSIGNATURES
+
+The declared variable `x` projects out of, and whether a field access was peeled to get
+there. Both indices and field accesses are removed, so `h.x[1].y` resolves to `h` - the
+variable metadata such as a clock is declared on, since a projection carries none of its
+own.
+"""
+function record_declared_root(x::SymbolicT)::Tuple{SymbolicT, Bool}
+    @match x begin
+        BSImpl.Term(; f, args) && if f isa Symbolics.SymbolicGetproperty end => begin
+            root, _ = record_declared_root(args[1]::SymbolicT)
+            return root, true
+        end
+        BSImpl.Term(; f, args) && if f === getindex end => begin
+            return record_declared_root(args[1]::SymbolicT)
+        end
+        _ => return x, false
+    end
+end
+
+"""
+    $TYPEDSIGNATURES
+
+Whether `x` is a parameter that does not vary with time. Excludes `@discretes` (`d(t)`)
+and callable parameter calls (`f(x)`).
+"""
+function is_time_invariant_parameter(x::SymbolicT)
+    MTKBase.isparameter(x) || return false
+    root, _ = record_declared_root(x)
+    return !(SU.iscall(root) && SU.operation(root) isa SymbolicT)
+end
+
+"""
+    $TYPEDSIGNATURES
+
+The record variable that `x` projects a leaf out of, and whether it is such a projection at
+all. Field accesses and array indices are both peeled, and operators commute, so every leaf
+of one record variable resolves to the same root - the fields of a record and the elements
+of an array of records alike.
+"""
+function record_clock_root(x::SymbolicT)::Tuple{SymbolicT, Bool}
+    @match x begin
+        BSImpl.Term(; f, args) && if f isa Symbolics.SymbolicGetproperty end => begin
+            root, _ = record_clock_root(args[1]::SymbolicT)
+            return root, true
+        end
+        BSImpl.Term(; f, args) && if f === getindex end => begin
+            # An index on its own is not a projection: `u[1]` of a plain array stays its
+            # own root. It only joins a group when a field access sits above or below it.
+            return record_clock_root(args[1]::SymbolicT)
+        end
+        BSImpl.Term(; f, args) && if f isa SU.Operator && length(args) == 1 end => begin
+            root, isprojection = record_clock_root(args[1]::SymbolicT)
+            isprojection || return x, false
+            return f(root)::SymbolicT, true
+        end
+        _ => return x, false
+    end
+end
+
+"""
 Update the equation-to-time domain mapping by inferring the time domain from the variables.
 """
 function infer_clocks!(ci::ClockInference)
@@ -390,6 +462,19 @@ function infer_clocks!(ci::ClockInference)
             _ => nothing
         end
     end
+    # Every leaf of one record variable shares a clock: the fields of a record, and the
+    # elements of an array of records, all resolve to the same root. A clock reaching any
+    # one of them therefore reaches the rest, and two that disagree are a conflict. A
+    # record used whole is its own root, and joins the group of its projections.
+    record_group = Dict{SymbolicT, Int}()
+    for (i, v) in enumerate(fullvars)
+        root, isprojection = record_clock_root(v)
+        isprojection || Symbolics.issymstruct(v) || continue
+        j = get!(record_group, root, i)
+        j == i && continue
+        add_edge!(inference_graph, (ClockVertex.Variable(i), ClockVertex.Variable(j)))
+    end
+
     infer_equation = InferEquationClosure(var_to_idx, inference_graph)
 
     for (ieq, eq) in enumerate(MTKBase.equations(sys))

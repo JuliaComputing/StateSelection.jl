@@ -528,6 +528,18 @@ function generate_system_equations!(state::TearingState, neweqs::Vector{Equation
                 else
                     var = substitute(fullvars[iv], total_sub)
                     eq = var ~ rhs
+                    # `var` becomes observed, but `contract_variables` finds dependencies
+                    # only through matched equations, not the block solve. So add the
+                    # solution's variables to every other equation incident on `iv`,
+                    # including the block's own (e.g. `b ~ -2a`).
+                    for e in copy(𝑑neighbors(graph, iv))
+                        e == ieq && continue
+                        for v in new_incidence
+                            add_edge!(graph, e, v)
+                        end
+                        # Unlike `D(x)` above, `var` is not added to `total_sub`, so the
+                        # equations that use it still refer to it: keep the edge to `iv`.
+                    end
                     push!(eq_generator.solved_eqs, eq)
                     push!(eq_generator.solved_vars, iv)
                     block_vars[j] = var
@@ -754,19 +766,63 @@ function solve_into!(cache, A::AbstractMatrix, b::AbstractVector)
     return b
 end
 
+"""
+    $TYPEDSIGNATURES
+
+Solve for another right-hand side `b` with the matrix of the last [`numeric_ldiv!`](@ref),
+reusing its factorization. `b` is overwritten with the solution.
+
+`A` only identifies the cache: its entries are not read. The matrix solved with is whatever
+the last solve of this array type and size on the current task left in the cache, so
+nothing else of that shape may be solved between the `numeric_ldiv!` and this call.
+"""
+function numeric_ldiv_again!(A::AbstractMatrix, b::AbstractVector)
+    return solve_again_into!(get_inline_linsolve_cache(A, b), b)
+end
+
+function solve_again_into!(cache, b::AbstractVector)
+    bwork = cache.b
+    copyto!(bwork, b)
+    cache.b = bwork
+    copyto!(b, CommonSolve.solve!(cache).u)
+    return b
+end
+
 function get_inline_linsolve_cache(A::AbstractMatrix, b::AbstractVector)
-    tls = task_local_storage()
-    key = (INLINE_LINSOLVE_CACHE, typeof(A), size(A))
-    cache = get(tls, key, nothing)
-    if cache === nothing
-        # `A` and `b` are views into the diffcache buffers of whichever problem happens
-        # to call first, and the cache keeps what it is handed, so it needs copies it owns.
-        # `copy` rather than `Matrix`/`Vector` so the cache keeps the array type it was
-        # given, which matters for anything living off the CPU.
-        cache = CommonSolve.init(LinearProblem(copy(A), copy(b)))
-        tls[key] = cache
-    end
+    # one typed `Dict` under a `Symbol` key, since a tuple key into task local storage
+    # (an `IdDict{Any, Any}`) would be boxed on every call
+    caches = get!(InlineLinsolveCachesT, task_local_storage(),
+        INLINE_LINSOLVE_CACHE)::InlineLinsolveCachesT
+    cache = get(caches, (typeof(A), size(A)), nothing)
+    return cache === nothing ? init_inline_linsolve_cache!(caches, A, b) : cache
+end
+
+# out of line, since inlined it slows every inline solve by ~25 ns on Julia 1.13
+@noinline function init_inline_linsolve_cache!(caches, A::AbstractMatrix, b::AbstractVector)
+    # `A` and `b` are views into the diffcache buffers of whichever problem happens
+    # to call first, and the cache keeps what it is handed, so it needs copies it owns.
+    # `copy` rather than `Matrix`/`Vector` so the cache keeps the array type it was
+    # given, which matters for anything living off the CPU.
+    cache = CommonSolve.init(LinearProblem(copy(A), copy(b)))
+    caches[(typeof(A), size(A))] = cache
     return cache
+end
+
+"""
+    $TYPEDSIGNATURES
+
+Whether the last [`numeric_ldiv!`](@ref) of this array type and size on the current task
+found `A` singular, so that it returned the minimum norm least squares solution instead of
+`A \\ b`.
+
+This reads the flag LinearSolve's default algorithm sets when the LU factorization fails
+and it redoes the solve with a column pivoted QR. The flag is internal to LinearSolve, so
+the answer is `false` whenever it is not there to read.
+"""
+function inline_linsolve_fell_back(A::AbstractMatrix, b::AbstractVector)
+    cacheval = get_inline_linsolve_cache(A, b).cacheval
+    hasfield(typeof(cacheval), :fell_back_to_qr) || return false
+    return getfield(cacheval, :fell_back_to_qr)::Bool
 end
 
 numeric_ldiv!(A, b) = CommonSolve.solve(LinearProblem(A, b)).u
@@ -787,9 +843,12 @@ end
 const INLINE_LINEAR_SCC_OP = safe_ldiv
 
 """
-Tag distinguishing this package's entries in task local storage. See [`numeric_ldiv!`](@ref).
+Key of this package's entry in task local storage, which holds the `LinearCache`s of
+[`numeric_ldiv!`](@ref) by array type and size.
 """
 const INLINE_LINSOLVE_CACHE = :ModelingToolkitTearing_inline_linsolve_cache
+
+const InlineLinsolveCachesT = Dict{Tuple{DataType, Dims{2}}, Any}
 
 """
     $TYPEDSIGNATURES
