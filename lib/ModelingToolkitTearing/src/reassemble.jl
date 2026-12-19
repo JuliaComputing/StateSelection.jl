@@ -869,19 +869,21 @@ end
 """
     $TYPEDSIGNATURES
 
-Whether the expression `ex` is zero for all values of its variables. A nonzero value at
-fixed values of the variables proves that it is not; otherwise `ex` is expanded.
+Whether the expression `ex` is zero for all values of its variables. A value at fixed
+values of the variables whose magnitude exceeds `tol` proves that it is not; otherwise `ex`
+is expanded. The tolerance excludes rounding errors of the evaluation, which can be nonzero
+for an expression that is zero for all values of its variables.
 """
-function _is_identically_zero(ex)
+function _is_identically_zero(ex; tol = 1e-8)
     SU._iszero(ex) && return true
     vars = Symbolics.get_variables(ex)
     vals = Dict{SymbolicT, Float64}(v => 0.6180339887498949 + 0.1i for (i, v) in enumerate(vars))
     val = try
-        SU.unwrap_const(Symbolics.unwrap(Symbolics.substitute(ex, vals)))
+        SU.unwrap_const(Symbolics.unwrap(Symbolics.substitute(ex, vals; fold = Val(true))))
     catch
         nothing
     end
-    val isa Number && isfinite(val) && !iszero(val) && return false
+    val isa Number && isfinite(val) && abs(val) > tol && return false
     return SU._iszero(Symbolics.unwrap(Symbolics.expand(ex)))
 end
 
