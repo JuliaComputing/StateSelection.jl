@@ -152,9 +152,10 @@ end
 
 # Coordinates occupy 1:n and their first derivatives n+1:2n. The equations are A q = 0,
 # their derivatives A D(q) = 0, and a dynamics equation matched to D(q[n]); D(q[j]) is
-# matched to the derivative of row j of A. Returns the coordinates whose derivatives are
-# demoted.
-function alias_rows_selection(A, priorities; exact = true)
+# matched to the derivative of row j of A. With `input = true`, a disconnected equation
+# determines the derivative of a known quantity, variable 2n + 1. Returns the coordinates
+# whose derivatives are demoted.
+function alias_rows_selection(A, priorities; exact = true, input = false)
     r, n = size(A)
     edges = Tuple{Int, Int}[]
     for j in 1:n, i in 1:r
@@ -162,17 +163,20 @@ function alias_rows_selection(A, priorities; exact = true)
         push!(edges, (i, j), (r + i, n + j))
     end
     push!(edges, (2r + 1, 2n))
-    structure = ddblock_structure(2r + 1, 2n, edges,
+    input && push!(edges, (2r + 2, 2n + 1))
+    structure = ddblock_structure(2r + 1 + input, 2n + input, edges,
         [i => i + n for i in 1:n], [i => r + i for i in 1:r])
-    m = Matching(2n)
+    m = Matching(2n + input)
     for j in 1:n
         m[n + j] = r + j
     end
-    matching = complete(m, 2r + 1)
+    input && (m[2n + 1] = 2r + 2)
+    matching = complete(m, 2r + 1 + input)
     jac = exact ? ((eqs, vars) -> A[eqs .- r, vars .- n]) : nothing
     state_priority = priorities === nothing ? nothing : i -> priorities[mod1(i, n)]
+    kw = input ? (; known_derivatives = BitSet([2n + 1]), has_known_variables = true) : (;)
     dummys, _ = StateSelection.dummy_derivative_graph!(structure, matching, jac,
-        state_priority, Val(false); tearing_alg = DummySetProbe())
+        state_priority, Val(false); tearing_alg = DummySetProbe(), kw...)
     return sort!(collect(dummys) .- n)
 end
 
@@ -194,5 +198,12 @@ end
         cols = alias_rows_selection(B, priorities)
         @test length(cols) == 3
         @test !iszero(LinearAlgebra.det(Rational{Int}.(B[:, cols])))
+    end
+
+    # A derivative of a known quantity in a disconnected subsystem does not change the
+    # selection in the other components.
+    for (M, priorities) in (([1 -1], [0, 0]), (A, [10, 0, 0]), (A, nothing))
+        @test alias_rows_selection(M, priorities; input = true) ==
+              alias_rows_selection(M, priorities)
     end
 end

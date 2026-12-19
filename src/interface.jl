@@ -117,6 +117,28 @@ equations.
 """
 get_mm(::TransformationState) = nothing
 
+"""
+    known_variable_incidence(state::TransformationState)
+
+The known quantities of the system in `state` that are not variables of its structure but
+whose derivatives may be, e.g. the inputs of the system. Each element of the returned vector
+is a tuple `(eqs, dvar)` of the equations that contain the quantity and the variable of the
+structure that is its derivative, or `nothing` if the structure contains no such variable.
+`eq_derivative!` adds the derivative of such a quantity as a variable when it differentiates
+an equation that contains it. The default is an empty vector.
+"""
+known_variable_incidence(::TransformationState) = Tuple{Vector{Int}, Union{Nothing, Int}}[]
+
+"""
+    known_derivative_variables(state::TransformationState)
+
+The variables of the structure in `state` that are derivatives of known quantities that are
+not variables of the structure (see [`known_variable_incidence`](@ref)). Index reduction may
+introduce further occurrences of them, so they are not torn before index reduction, like
+differentiated variables. The default is an empty set.
+"""
+known_derivative_variables(::TransformationState) = BitSet()
+
 function eq_derivative_graph!(s::SystemStructure, eq::Int)
     add_vertex!(s.graph, SRC)
     s.solvable_graph === nothing || add_vertex!(s.solvable_graph, SRC)
