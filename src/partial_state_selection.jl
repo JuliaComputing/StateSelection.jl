@@ -1,4 +1,5 @@
 using BipartiteGraphs: Unassigned, maximal_matching
+using DataStructures: IntDisjointSet, find_root!, in_same_set
 
 function partial_state_selection_graph!(state::TransformationState)
     var_eq_matching = complete(pantelides!(state))
@@ -269,16 +270,9 @@ function merge_dummy_derivative_blocks(
         end
     end
 
-    # Union-find over SCC indices, merging along differentiated equations that are
+    # Disjoint sets of SCC indices, merged along differentiated equations that are
     # incident to candidate variables outside the SCC they are matched in.
-    parent = collect(1:length(var_sccs))
-    function root(i::Int)
-        while parent[i] != i
-            parent[i] = parent[parent[i]]
-            i = parent[i]
-        end
-        i
-    end
+    components = IntDisjointSet(length(var_sccs))
     merged_any = false
     for (i, vars) in enumerate(var_sccs), var in vars
         eq = var_eq_matching[var]
@@ -290,12 +284,8 @@ function merge_dummy_derivative_blocks(
             j = scc_of_candidate[var2]
             (j == 0 || j == i) && continue
             !known_eq && var2 in lower_order && continue
-            ri = root(i)
-            rj = root(j)
-            ri == rj && continue
-            # union by min keeps roots at the first SCC of each block, which
-            # preserves the original SCC order in the output
-            parent[max(ri, rj)] = min(ri, rj)
+            in_same_set(components, i, j) && continue
+            union!(components, i, j)
             merged_any = true
         end
     end
@@ -308,14 +298,14 @@ function merge_dummy_derivative_blocks(
     if state_priority !== nothing
         for (i, vars) in enumerate(var_sccs), var in vars
             scc_of_candidate[var] == i || continue
-            r = root(i)
+            r = find_root!(components, i)
             p = state_priority(var)
             pmin[r] = min(pmin[r], p)
             pmax[r] = max(pmax[r], p)
         end
     end
     for (i, vars) in enumerate(var_sccs), var in vars
-        r = root(i)
+        r = find_root!(components, i)
         eq = var_eq_matching[var]
         if var in known_derivatives ||
            (eq isa Int && any(in(known_derivatives), 𝑠neighbors(graph, eq)))
@@ -325,13 +315,13 @@ function merge_dummy_derivative_blocks(
     end
     nsccs = zeros(Int, length(var_sccs))
     for i in eachindex(var_sccs)
-        nsccs[root(i)] += 1
+        nsccs[find_root!(components, i)] += 1
     end
     merged_any = false
     blocks = Vector{Int}[]
     block_of_root = Dict{Int, Int}()
     for (i, vars) in enumerate(var_sccs)
-        r = root(i)
+        r = find_root!(components, i)
         if pmin[r] < pmax[r] && nsccs[r] > 1
             merged_any = true
             k = get!(block_of_root, r) do
