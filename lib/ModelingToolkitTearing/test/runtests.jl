@@ -168,7 +168,11 @@ end
     f!(du, prob.u0, prob.p, 0.0)
     # the solve used to build a fresh `LinearProblem` and `LinearCache` per call, which
     # cost ~1.4 kB and 23 allocations regardless of the size of the system
-    @test @allocated(f!(du, prob.u0, prob.p, 0.0)) < 512
+    @test @allocated(f!(du, prob.u0, prob.p, 0.0)) < 256
+    # and the cache lookup used to box its key on every call
+    A, b = rand(2, 2), rand(2)
+    MTKTearing.get_inline_linsolve_cache(A, b)
+    @test @allocated(MTKTearing.get_inline_linsolve_cache(A, b)) == 0
 
     # the same system without inlining is the reference for the values
     @mtkcompile refsys = System(eqs, t)
@@ -200,6 +204,15 @@ end
 
     # and the cache recovers for the next well conditioned solve of the same shape
     @test MTKTearing.numeric_ldiv!(copy(A), [1.0, 2.0]) ≈ expected
+
+    # another right-hand side for the same matrix reuses the factorization, in place
+    c = [3.0, -1.0]
+    @test MTKTearing.numeric_ldiv_again!(A, c) ≈ A \ [3.0, -1.0]
+    @test c ≈ A \ [3.0, -1.0]
+    @test @allocated(MTKTearing.numeric_ldiv_again!(A, c)) == 0
+    # also after the fallback for a singular matrix
+    MTKTearing.numeric_ldiv!(copy(S), [1.0, 2.0])
+    @test MTKTearing.numeric_ldiv_again!(S, [3.0, 1.0]) ≈ pinv(S) * [3.0, 1.0]
 end
 
 @testset "Inline linear SCC derivatives stay correct across repeated solves" begin
@@ -269,6 +282,8 @@ end
     refprob.f.f(refdu, refprob.u0, refprob.p, 0.0)
     @test du[1] ≈ refdu[1]
 end
+
+include("enzyme.jl")
 
 @testset "`inline_linear_systems` diagnostic" begin
     @variables x(t) y(t) z(t) w(t) q(t)
@@ -511,6 +526,62 @@ MTKTearing.is_timevarying_operator(::Op3) = true
     @test_throws MTKTearing.ExpectedDiscreteClockPartitionError MTKTearing.infer_clocks!(ci)
 end
 
+@testset "Time-invariant parameter arguments of clock operators are not given a clock" begin
+    @parameters p q[1:2]
+    @discretes d(t)
+    @variables x(t) h(t) y(t)
+    clk1 = Clock(0.1)
+    clk2 = Clock(0.2)
+    clk3 = Clock(0.3)
+    k1 = ShiftIndex(clk1)
+    k2 = ShiftIndex(clk2)
+    k3 = ShiftIndex(clk3)
+
+    for par in (p, q[1], Initial(x))
+        @test MTKTearing.is_time_invariant_parameter(unwrap(par))
+    end
+    for nonpar in (d, x, 2p)
+        @test !MTKTearing.is_time_invariant_parameter(unwrap(nonpar))
+    end
+
+    # The parameter is an argument on `Op1`'s output clock `clk1`, and is also
+    # read on `clk2`.
+    for par in (p, q[1])
+        eqs = [
+            x(k1) ~ 0.5x(k1 - 1)
+            h(k2) ~ 0.5h(k2 - 1) + par
+            y(k1) ~ x(k1) + Op1(h, par)
+        ]
+        @named sys = System(eqs, t, [x, h, y], [p, q])
+        ts = TearingState(sys)
+        ci = MTKTearing.ClockInference(ts)
+        MTKTearing.infer_clocks!(ci)
+        @test !haskey(ci.expression_clocks, unwrap(par))
+        @test ci.expression_clocks[h] == clk2
+        @test ci.var_domain[findfirst(isequal(h), ts.fullvars)] == clk2
+        @test ci.var_domain[findfirst(isequal(Op1(h, par)), ts.fullvars)] == clk1
+    end
+
+    # `p` is an argument of two `Op1`s with outputs on `clk1` and `clk3`.
+    @variables x(t) h(t) z(t)
+    eqs = [
+        x(k1) ~ 0.5x(k1 - 1) + Op1(h, p)
+        h(k2) ~ 0.5h(k2 - 1)
+        z(k3) ~ 0.5z(k3 - 1) + Op1(x, p)
+    ]
+    @named sys = System(eqs, t, [x, h, z], [p])
+    ts = TearingState(sys)
+    ci = MTKTearing.ClockInference(ts)
+    MTKTearing.infer_clocks!(ci)
+    @test !haskey(ci.expression_clocks, p)
+    @test ci.var_domain[findfirst(isequal(x), ts.fullvars)] == clk1
+    @test ci.var_domain[findfirst(isequal(h), ts.fullvars)] == clk2
+    @test ci.var_domain[findfirst(isequal(z), ts.fullvars)] == clk3
+    @test ci.var_domain[findfirst(isequal(Op1(h, p)), ts.fullvars)] == clk1
+    @test ci.var_domain[findfirst(isequal(Op1(x, p)), ts.fullvars)] == clk3
+    @test issetequal(ci.all_clocks, [clk1, clk2, clk3])
+end
+
 @testset "Equation sorting does safe exponentiation" begin
     # https://github.com/SciML/ModelingToolkit.jl/issues/4708
     @variables x(t) y(t)
@@ -523,6 +594,56 @@ end
     @variables x(t)[1:2]
     @mtkcompile sys = System([D(x) ~ x], t; initialization_eqs = [x.^2 ~ 2ones(2)])
     @test issetequal(initialization_equations(sys), [x[1]^2 ~ 2, x[2]^2 ~ 2])
+end
+
+@testset "`init_eqs_source` is tracked consistently with initialization equations" begin
+    function Inner(; name)
+        @variables x(t)[1:2] y(t)
+        return System(
+            [D(x) ~ -x, D(y) ~ -y], t, [x, y], []; name,
+            initialization_eqs = [x .^ 2 ~ 2ones(2), y ~ 1.0]
+        )
+    end
+    @named inner = Inner()
+    @variables z(t)
+    @named outer = System(
+        [D(z) ~ -z], t, [z], []; systems = [inner], initialization_eqs = [z ~ inner.y]
+    )
+    flat, src_info = MTKBase.expand_connections(outer, Val(true))
+    @test src_info.init_eqs_source == [[:outer], [:outer, :inner], [:outer, :inner]]
+
+    ts_eager = TearingState(flat, src_info)
+    @test length(ts_eager.init_eqs_source) == length(initialization_equations(ts_eager.sys))
+    @test ts_eager.init_eqs_source == [[:outer], [:outer, :inner], [:outer, :inner], [:outer, :inner]]
+
+    ts_deferred = TearingState(flat, src_info; defer_scalarization = true)
+    # not yet expanded per scalar equation
+    @test ts_deferred.init_eqs_source == src_info.init_eqs_source
+    MTKTearing.scalarize_tearing_state_eqs!(ts_deferred)
+    @test ts_deferred.init_eqs_source == ts_eager.init_eqs_source
+    @test isequal(
+        initialization_equations(ts_deferred.sys), initialization_equations(ts_eager.sys)
+    )
+
+    # Subsetting (as done for clock partitions) keeps sources aligned with init equations
+    ts = TearingState(flat, src_info; defer_scalarization = true)
+    neqs = length(equations(ts))
+    nvars = length(ts.fullvars)
+    sub = MTKTearing.system_subset(ts, collect(1:neqs), [3, 1], collect(1:nvars))
+    @test sub.init_eqs_source == [[:outer, :inner], [:outer]]
+    @test isequal(initialization_equations(sub.sys), initialization_equations(ts.sys)[[3, 1]])
+
+    # Without source information nothing is tracked
+    @test isempty(TearingState(outer).init_eqs_source)
+    # Old-style source information (no init sources) is accepted
+    old_info = MTKBase.EquationSourceInformation(src_info.eqs_source, src_info.is_connection_equation)
+    @test isempty(TearingState(flat, old_info).init_eqs_source)
+
+    # End to end through `mtkcompile`
+    sys = mtkcompile(outer)
+    srcs = MTKBase.get_tearing_state(sys).init_eqs_source
+    @test length(srcs) == length(initialization_equations(sys)) == 4
+    @test sort(srcs) == sort(ts_eager.init_eqs_source)
 end
 
 @testset "`TearingState` does not drop initial conditions for partially present array variables" begin
@@ -689,6 +810,43 @@ end
     @test Set(unknowns(sys)) == Set([e, c, d])
 end
 
+@testset "Inline linear SCCs keep the incidence of variables they make observed" begin
+    # The jacobian sparsity of a torn system is read off the tearing graph. A variable
+    # solved by an inline linear SCC and made observed must leave behind its dependencies
+    # in the equations that use it, e.g. `D(x) ~ xˍt` with `xˍt` a function of `x` and `y`,
+    # including the block's own equations, e.g. `b ~ -2a` with `a` torn in case 3.
+    @variables x(t) y(t) a(t) b(t)
+    @variables z(t)[1:3]
+    A = [1 0.3 0.2; 0.1 1 0.4; 0.2 0.1 1]
+    cases = [
+        [D(x) + 0.5D(y) ~ y - x, D(y) + 0.5D(x) ~ x - y],
+        [sum(A[i, j] * D(z[j]) for j in 1:3) ~ -z[i] + z[mod1(i + 1, 3)]^2 for i in 1:3],
+        [D(x) ~ b, a + 0.5b ~ 0, 0.3a - b ~ cos(x)],
+    ]
+    # `analytical_linear_scc_limit = 0` sends blocks larger than 1x1 through `LinearSolve`
+    @testset "case $i, analytical_linear_scc_limit = $limit" for (i, eqs) in enumerate(cases), limit in (0, 2)
+        ralg = MTKTearing.DefaultReassembleAlgorithm(;
+            inline_linear_sccs = true, analytical_linear_scc_limit = limit
+        )
+        sys = mtkcompile(System(eqs, t; name = :sys); reassemble_alg = ralg)
+        @test !isempty(observed(sys))
+        if i == 2 && limit == 0
+            @test !isempty(inline_linear_systems(sys))
+        end
+        S = MTKBase.jacobian_sparsity(sys)
+        prob = ODEProblem(
+            sys, Dict(u => 0.3 for u in unknowns(sys)), (0.0, 1.0); build_initializeprob = false
+        )
+        u = collect(range(0.5; step = 0.25, length = length(prob.u0)))
+        J = ForwardDiff.jacobian(u) do u
+            du = similar(u)
+            prob.f(du, u, prob.p, 0.1)
+            du
+        end
+        @test all(S .| iszero.(J))
+    end
+end
+
 @testset "`TearingState` ignores `MTK.HOMOTOPY_LAMBDA`" begin
     @variables x(t)
     @named sys = System([D(x) ~ x * MTKBase.HOMOTOPY_LAMBDA], t, [x], [])
@@ -795,6 +953,79 @@ end
     end
     @test unwrap(xd) in vars
     @test !(unwrap(xd(k - 1)) in vars)
+end
+
+struct ClockRecordLeaf
+    x::Real
+    y::Real
+end
+struct ClockRecordNested
+    x::Real
+    f::ClockRecordLeaf
+end
+@symstruct ClockRecordLeaf
+@symstruct ClockRecordNested
+clock_record_leaf_fn(p::ClockRecordLeaf) = p.x + p.y
+clock_record_nested_fn(n::ClockRecordNested) = n.x
+@register_symbolic clock_record_leaf_fn(p::ClockRecordLeaf)
+@register_symbolic clock_record_nested_fn(n::ClockRecordNested)
+
+@testset "A record used whole shares a clock with its projections" begin
+    @variables z(t) zd(t) w1(t) w2(t) p(t)::ClockRecordLeaf n(t)::ClockRecordNested
+    clock = Clock(0.1)
+    function inferred_domains(eqs)
+        @named sys = System(eqs, t)
+        ci = MTKTearing.infer_clocks!(MTKTearing.ClockInference(TearingState(sys)))
+        return Dict(ci.ts.fullvars .=> ci.var_domain)
+    end
+    sampled = [D(z) ~ -z, zd ~ Sample(clock)(z)]
+
+    @testset "leaf" begin
+        domains = inferred_domains([sampled; w1 ~ clock_record_leaf_fn(p) + zd; w2 ~ p.x])
+        @test domains[unwrap(p)] == clock
+        @test domains[unwrap(p.x)] == clock
+        @test domains[unwrap(w2)] == clock
+    end
+    @testset "sub-record" begin
+        domains = inferred_domains(
+            [sampled; w1 ~ clock_record_nested_fn(n) + zd; w2 ~ clock_record_leaf_fn(n.f)])
+        @test domains[unwrap(n)] == clock
+        @test domains[unwrap(n.f)] == clock
+        @test domains[unwrap(w2)] == clock
+    end
+    @testset "sub-record on a conflicting clock" begin
+        @test_throws "multiple associated clocks" inferred_domains(
+            [sampled; w1 ~ clock_record_nested_fn(n) + zd; w2 ~ clock_record_leaf_fn(n.f) + z])
+    end
+end
+
+@enum NoResidualMode NoResidualOff NoResidualOn
+no_residual_pick(x) = x > 0.5 ? NoResidualOn : NoResidualOff
+no_residual_value(m::NoResidualMode) = Float64(Int(m))
+@register_symbolic no_residual_pick(x)::NoResidualMode
+@register_symbolic no_residual_value(m::NoResidualMode)
+
+@testset "Equations without a residual" begin
+    @variables x(t) y(t) m(t)::NoResidualMode n(t)::NoResidualMode a(t)::Any
+
+    @testset "are kept as written" begin
+        @named sys = System([D(x) ~ -x, m ~ no_residual_pick(x), y ~ a, 2y ~ x], t)
+        eqs = equations(TearingState(sys; sort_eqs = false))
+        @test isequal(eqs[2].lhs, unwrap(m))
+        @test isequal(eqs[3].lhs, unwrap(y))
+        @test SU._iszero(eqs[4].lhs)
+    end
+    @testset "compile as explicit assignments" begin
+        @mtkcompile sys = System([D(x) ~ -x, m ~ no_residual_pick(x), n ~ m, a ~ x, y ~ a], t)
+        @test issetequal(unknowns(sys), [x])
+        @test issetequal([eq.lhs for eq in observed(sys)], [m, n, a, y])
+    end
+    @testset "error when they have to be solved" begin
+        @named sys = System([D(x) ~ -no_residual_value(m), m ~ no_residual_pick(x)], t)
+        @test_throws MTKTearing.NoResidualEquationError mtkcompile(sys)
+        @named sys = System([D(x) ~ -y, a ~ x, y ~ a], t)
+        @test_throws MTKTearing.NoResidualEquationError mtkcompile(sys)
+    end
 end
 
 # Adapted from the tests of JuliaComputing/StateSelection.jl#191.

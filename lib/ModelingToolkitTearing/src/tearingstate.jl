@@ -100,6 +100,12 @@ mutable struct TearingState <: StateSelection.TransformationState{System}
     """
     eqs_source::Vector{Vector{Symbol}}
     """
+    Source information for each initialization equation of `sys`, with the same
+    convention as `eqs_source`. If this field is empty, either the system has no
+    initialization equations or source information is unknown.
+    """
+    init_eqs_source::Vector{Vector{Symbol}}
+    """
     A `SparseMatrixCLIL` identifying equations which are integer-coefficient linear
     combinations of variables.
     """
@@ -146,6 +152,31 @@ function Base.push!(ev::EquationsView, eq)
     push!(ev.ts.extra_eqs, eq)
 end
 
+"""
+    $(TYPEDSIGNATURES)
+
+The message for a symbol that occurs in the system without being declared in it.
+
+`v` is what the equations mention and `v′` what it projects from - the two differ when `v`
+is an array element or a field of a record. Neither being an unknown means the system was
+never told about it, which is most often a symbol introduced for a value (an initial
+condition, or a field destructured out of a record) and then left out of the parameter
+list.
+"""
+function unknown_or_parameter_message(v, v′)
+    origin = isequal(v, v′) ? lazy"`$v`" : lazy"`$v`, which projects from `$v′`,"
+    return lazy"""
+    $origin occurs in the system but is neither an unknown nor a parameter of it.
+
+    Declare it in the system, in whichever list it belongs to:
+
+        System(eqs, t, [unknowns...], [parameters..., $v′])
+
+    A symbol used only to give something a value - an initial condition, or a field \
+    destructured out of a record - is a parameter, and has to be passed as one.
+    """
+end
+
 function TearingState(sys::System, source_info::Union{Nothing, MTKBase.EquationSourceInformation} = nothing; check::Bool = true, sort_eqs::Bool = true, defer_scalarization::Bool = false)
     # flatten system
     if source_info === nothing
@@ -160,6 +191,13 @@ function TearingState(sys::System, source_info::Union{Nothing, MTKBase.EquationS
     MTKBase.check_no_parameter_equations(sys)
     iv = MTKBase.get_iv(sys)
     sources = Vector{Vector{Symbol}}()
+    init_sources = Vector{Vector{Symbol}}()
+    if source_info !== nothing && !isempty(source_info.init_eqs_source)
+        @assert length(initialization_equations(sys)) == length(source_info.init_eqs_source) """
+        Mismatch between initialization equation source information provided to \
+        `TearingState` and the structure of the system.
+        """
+    end
     # flatten array equations
     if defer_scalarization
         # Don't scalarize eagerly — defer scalarization to after clock inference (via
@@ -171,6 +209,7 @@ function TearingState(sys::System, source_info::Union{Nothing, MTKBase.EquationS
             of the system.
             """
             sources = Vector{Vector{Symbol}}(source_info.eqs_source)
+            init_sources = Vector{Vector{Symbol}}(source_info.init_eqs_source)
         end
         eqs = Vector{Equation}(equations(sys))
     else
@@ -184,6 +223,13 @@ function TearingState(sys::System, source_info::Union{Nothing, MTKBase.EquationS
                 scal_eq = MTKBase.flatten_equation(eq)
                 for _ in scal_eq
                     push!(sources, src)
+                end
+            end
+        end
+        if source_info !== nothing && !isempty(source_info.init_eqs_source)
+            for (eq, src) in zip(initialization_equations(sys), source_info.init_eqs_source)
+                for _ in MTKBase.flatten_equation(eq)
+                    push!(init_sources, src)
                 end
             end
         end
@@ -295,7 +341,7 @@ function TearingState(sys::System, source_info::Union{Nothing, MTKBase.EquationS
                     end
                 end
                 if !isvalid
-                    throw(ArgumentError("$v is present in the system but $v′ is not an unknown."))
+                    throw(ArgumentError(unknown_or_parameter_message(v, v′)))
                 end
 
                 isempty(SU.shape(v)::SU.ShapeVecT) && addvar!(v, VARIABLE)
@@ -385,7 +431,7 @@ function TearingState(sys::System, source_info::Union{Nothing, MTKBase.EquationS
                 end
             end
             if !isvalid
-                throw(ArgumentError("$v is present in the system but $v′ is not an unknown."))
+                throw(ArgumentError(unknown_or_parameter_message(v, v′)))
             end
 
             addvar!(v, VARIABLE)
@@ -510,7 +556,8 @@ function TearingState(sys::System, source_info::Union{Nothing, MTKBase.EquationS
                                 canonical_ranks, false)
     return TearingState(sys, fullvars, structure, Equation[], param_derivative_map,
                         no_deriv_params, original_eqs, Equation[], falses(length(fullvars)),
-                        typeof(sys)[], sources, nothing, Dict{SymbolicT, SymbolicT}())
+                        typeof(sys)[], sources, init_sources, nothing,
+                        Dict{SymbolicT, SymbolicT}())
 end
 
 """
@@ -796,12 +843,24 @@ function scalarize_tearing_state_eqs!(ts::TearingState)
     graph = build_incidence_graph(length(fullvars), symbolic_incidence, var2idx)
 
     sys = ts.sys
-    init_eqs = MTKBase.flatten_equations(initialization_equations(sys))
+    arr_init_eqs = initialization_equations(sys)
+    init_eqs_source = ts.init_eqs_source
+    new_init_sources = Vector{Vector{Symbol}}()
+    if !isempty(init_eqs_source)
+        sizehint!(new_init_sources, length(init_eqs_source))
+        for (eq, src) in zip(arr_init_eqs, init_eqs_source)
+            for _ in MTKBase.flatten_equation(eq)
+                push!(new_init_sources, src)
+            end
+        end
+    end
+    init_eqs = MTKBase.flatten_equations(arr_init_eqs)
     @set! sys.initialization_eqs = init_eqs
     @set! sys.eqs = new_eqs
     ts.sys = sys
     ts.original_eqs = new_orig
     ts.eqs_source = new_sources
+    ts.init_eqs_source = new_init_sources
 
     structure = ts.structure
     @set! structure.graph = complete(graph)
@@ -913,15 +972,71 @@ function collect_vars_to_set!(buffer::Set{SymbolicT}, vars::Vector{SymbolicT})
             BSImpl.Term(; f, args) && if f === getindex end => push!(buffer, args[1])
             _ => nothing
         end
+        if Symbolics.issymstruct(x) #symstruct case
+            for leaf in collect(Symbolics.SymStruct{SU.symtype(x)}(x))::Vector{SymbolicT}
+                push!(buffer, leaf)
+            end
+            continue
+        end
         sh = SU.shape(x)
         sh isa SU.Unknown && continue
         sh = sh::SU.ShapeVecT
         isempty(sh) && continue
         idxs = SU.stable_eachindex(x)
         for i in idxs
-            push!(buffer, x[i])
+            el = x[i]
+            push!(buffer, el)
+            # An array of records looks like a plain array by shape, so each element is
+            # itself a record and its leaves have to be collected as well.
+            if Symbolics.issymstruct(el)
+                for leaf in collect(Symbolics.SymStruct{SU.symtype(el)}(el))::Vector{SymbolicT}
+                    push!(buffer, leaf)
+                end
+            end
         end
     end
+end
+
+"""
+    $TYPEDSIGNATURES
+
+Whether `eq` has a residual `rhs - lhs`. Numbers and arrays of numbers subtract; structs,
+instances of an enumeration and untyped values do not.
+"""
+function has_residual(eq::Equation)
+    return SU._numeric_or_arrnumeric_symtype(eq.lhs) && SU._numeric_or_arrnumeric_symtype(eq.rhs)
+end
+
+"""
+    $TYPEDEF
+
+Thrown when structural simplification needs the residual of an equation that has none.
+"""
+struct NoResidualEquationError <: Exception
+    eq::Equation
+end
+
+function Base.showerror(io::IO, err::NoResidualEquationError)
+    (; eq) = err
+    print(io, """
+    Structural simplification cannot solve the equation
+
+      $eq
+
+    Its sides have types `$(SU.symtype(eq.lhs))` and `$(SU.symtype(eq.rhs))`, and only \
+    numbers have the residual `rhs - lhs` that solving needs. Nonnumeric comparisons \
+    are allowed for observed variables or that are in discrete-time. If this was supposed to \
+    be in discrete time, make sure that it's on a discrete clock.""")
+end
+
+"""
+    $TYPEDSIGNATURES
+
+The residual `rhs - lhs` of `eq`. Throws [`NoResidualEquationError`](@ref) if it has none.
+"""
+function equation_residual(eq::Equation)
+    has_residual(eq) || throw(NoResidualEquationError(eq))
+    return eq.rhs - eq.lhs
 end
 
 function canonicalize_eq!(param_derivative_map::Dict{SymbolicT, SymbolicT}, no_deriv_params::Set{SymbolicT}, eqs_to_retain::BitVector, ps::Set{SymbolicT}, @nospecialize(iv::Union{Nothing, SymbolicT}), i::Int, eq::Equation)
@@ -954,8 +1069,10 @@ function canonicalize_eq!(param_derivative_map::Dict{SymbolicT, SymbolicT}, no_d
         _ => begin
             # Skip canonicalization for array-shaped lhs — creating `0 ~ rhs - lhs`
             # would fail with a size mismatch. Array equations are scalarized later by
-            # scalarize_tearing_state_eqs!, which applies canonical form to each scalar piece.
-            if isempty(SU.shape(lhs)::SU.ShapeVecT)
+            # scalarize_tearing_state_eqs!, which splits them into one `lhs ~ rhs` per element.
+            # An equation with a side that is not a number, such as a struct or an instance
+            # of an enumeration, has no residual either, and is kept as written.
+            if isempty(SU.shape(lhs)::SU.ShapeVecT) && has_residual(eq)
                 eq = Symbolics.COMMON_ZERO ~ (rhs - lhs)
             end
         end

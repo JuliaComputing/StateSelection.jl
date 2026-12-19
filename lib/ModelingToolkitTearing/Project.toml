@@ -1,6 +1,6 @@
 name = "ModelingToolkitTearing"
 uuid = "6bb917b9-1269-42b9-9f7c-b0dca72083ab"
-version = "1.20.7"
+version = "1.20.10"
 authors = ["Aayush Sabharwal <aayush.sabharwal@juliahub.com>"]
 
 [deps]
@@ -22,15 +22,23 @@ SymbolicUtils = "d1185830-fcd6-423d-90d6-eec64667417b"
 Symbolics = "0c5d862f-8b57-4792-8d23-62f2024744c7"
 UUIDs = "cf7118a7-6976-5b1a-9a39-7adc72f591a4"
 
+[weakdeps]
+EnzymeCore = "f151be2c-9106-41f4-ab19-57ee4f262869"
+
+[extensions]
+ModelingToolkitTearingEnzymeCoreExt = "EnzymeCore"
+
 [compat]
 BipartiteGraphs = "0.1.3"
 CommonSolve = "0.2"
 DocStringExtensions = "0.7, 0.8, 0.9"
+Enzyme = "0.13"
+EnzymeCore = "0.8.16"
 ForwardDiff = "1.3"
 Graphs = "1"
 LinearAlgebra = "1"
 ModelingToolkit = "11"
-ModelingToolkitBase = "1.57.1"
+ModelingToolkitBase = "1.79.1"
 Moshi = "0.3.7"
 OffsetArrays = "1"
 OrderedCollections = "1.8.1, 2"
@@ -41,15 +49,16 @@ SparseArrays = "1"
 StateSelection = "1.11"
 SymbolicIndexingInterface = "0.3"
 SymbolicUtils = "4.25"
-Symbolics = "7.20"
+Symbolics = "7.23"
 UUIDs = "1"
 julia = "1.10"
 
 [extras]
+Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
 ForwardDiff = "f6369f11-7733-5829-9624-2563aa707210"
 ModelingToolkit = "961ee093-0014-501f-94e3-6117800e7a78"
 OrdinaryDiffEqRosenbrock = "43230ef6-c299-4910-a778-202eb28ce4ce"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [targets]
-test = ["OrdinaryDiffEqRosenbrock", "Test", "ModelingToolkit", "ForwardDiff"]
+test = ["OrdinaryDiffEqRosenbrock", "Test", "ModelingToolkit", "ForwardDiff", "Enzyme"]
