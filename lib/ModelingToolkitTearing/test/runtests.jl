@@ -1144,3 +1144,14 @@ end
     A = [sin(sv) cos(sv)+2; cos(sv)+2 sin(sv)]
     @test f([sv], p, 0.0) ≈ A \ [1.0, 2.0]
 end
+
+@testset "Test of a determinant for zero" begin
+    @variables s a
+    # The evaluation at fixed values gives a rounding error for these zero polynomials.
+    @test MTKTearing._is_identically_zero(unwrap((s + 1)^2 - (s^2 + 2s + 1)))
+    @test MTKTearing._is_identically_zero(unwrap((s + a)^3 - (s^3 + 3s^2 * a + 3s * a^2 + a^3)))
+    @test !MTKTearing._is_identically_zero(unwrap(s - a))
+    # Function calls are evaluated numerically, so that the expression is not expanded.
+    @test !MTKTearing._is_identically_zero(unwrap(sin(s) * (1 + s + a)^40 - 1))
+    @test (@elapsed MTKTearing._is_identically_zero(unwrap(sin(s) * (1 + s + a)^40 - 1))) < 1
+end
