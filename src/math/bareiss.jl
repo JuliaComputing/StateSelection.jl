@@ -23,7 +23,7 @@ function bareiss_update!(zero!, M::StridedMatrix, k, swapto, pivot,
             flag = flag | r
         end
     end
-    iszero(flag) || error("Overflow occurred")
+    iszero(flag) || throw(OverflowError("Overflow occurred"))
     zero!(M, (k + 1):size(M, 1), k)
 end
 
