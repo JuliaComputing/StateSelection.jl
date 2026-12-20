@@ -42,6 +42,7 @@ ModelingToolkitBase = "1.79.1"
 Moshi = "0.3.7"
 OffsetArrays = "1"
 OrderedCollections = "1.8.1, 2"
+OrdinaryDiffEqRosenbrock = "1, 2"
 SciMLBase = "2.108, 3"
 Setfield = "0.7, 0.8, 1"
 SparseArrays = "1"
@@ -56,7 +57,8 @@ julia = "1.10"
 Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
 ForwardDiff = "f6369f11-7733-5829-9624-2563aa707210"
 ModelingToolkit = "961ee093-0014-501f-94e3-6117800e7a78"
+OrdinaryDiffEqRosenbrock = "43230ef6-c299-4910-a778-202eb28ce4ce"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [targets]
-test = ["Test", "ModelingToolkit", "ForwardDiff", "Enzyme"]
+test = ["OrdinaryDiffEqRosenbrock", "Test", "ModelingToolkit", "ForwardDiff", "Enzyme"]
