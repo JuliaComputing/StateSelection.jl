@@ -931,6 +931,15 @@ function get_linear_scc_linsol(state::TearingState, alg_eqs::Vector{Int},
             resid = Symbolics.simplify(resid)
         end
         b[eqidx] = subber(resid)
+
+        # Linear expansion cannot determine which element a runtime index selects.
+        indexed = symbolically_indexed_vars(b[eqidx])
+        isempty(indexed) && continue
+        for (varidx, ivar) in enumerate(alg_vars)
+            vars_mask[varidx] || continue
+            v = fullvars[ivar]
+            (v in indexed || MTKBase.split_indexed_var(v)[1] in indexed) && return nothing
+        end
     end
 
     for (varidx, var) in enumerate(vars)
@@ -939,7 +948,7 @@ function get_linear_scc_linsol(state::TearingState, alg_eqs::Vector{Int},
         for (eqidx, resid) in enumerate(b)
             eqs_mask[eqidx] || continue
             Graphs.has_edge(graph, BipartiteEdge(alg_eqs[eqidx], alg_vars[varidx])) || continue
-            p, q, islinear = lex(resid)
+            p, q, islinear = expand_indexed(lex, resid, var)
             islinear || return nothing
             if !SU._iszero(p)
                 # We're iterating in increasing `varidx` (column index) so we can just `push!`
@@ -1402,7 +1411,7 @@ Solve equation `eq` for `var`, substitute previously solved variables, and retur
 """
 function make_solved_equation(var, eq, total_sub; simplify = false)
     residual = eq.lhs - eq.rhs
-    a, b, islinear = Symbolics.linear_expansion(residual, var)
+    a, b, islinear = expand_indexed(Symbolics.LinearExpander(var), residual, var)
     # 0 ~ a * var + b
     # var ~ -b/a
     if SU._iszero(a)
