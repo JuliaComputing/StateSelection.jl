@@ -74,7 +74,7 @@ function trivial_tearing!(ts::TransformationState, mm::Union{SparseMatrixCLIL, N
             invview(var_to_diff)[vari] === nothing || continue
             # get the equations that the candidate matched variable is present in, except
             # those equations which have already been torn as observed
-            eqidxs = setdiff(𝑑neighbors(graph, vari), trivial_idxs)
+            eqidxs = filter(!in(trivial_idxs), 𝑑neighbors(graph, vari))
             # it should only be present in this equation
             length(eqidxs) == 1 || continue
             eqi = only(eqidxs)
