@@ -1,7 +1,7 @@
 module StateSelection
 
 using DocStringExtensions
-using Setfield: @set!, @set
+using Accessors: @reset, @set
 using Graphs
 import SparseArrays
 import OrderedCollections: OrderedSet

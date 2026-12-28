@@ -286,7 +286,7 @@ function generate_derivative_variables!(
     new_sccs = insert_sccs(var_sccs, sccs_to_insert)
 
     if mm !== nothing
-        @set! mm.ncols = ndsts(graph)
+        @reset mm.ncols = ndsts(graph)
     end
 
     return new_sccs
@@ -1558,15 +1558,15 @@ function update_simplified_system!(
         end
         unknowns = _unknowns
     end
-    @set! sys.unknowns = unknowns
+    @reset sys.unknowns = unknowns
 
     if array_hack
         tf = MTKBase.add_array_observed!(obs, unknowns)
         sys = MTKBase.with_reversible_transformation(sys, tf)
     end
 
-    @set! sys.eqs = neweqs
-    @set! sys.observed = obs
+    @reset sys.eqs = neweqs
+    @reset sys.observed = obs
 
     # Only makes sense for time-dependent
     if MTKBase.has_schedule(sys)
@@ -1576,10 +1576,10 @@ function update_simplified_system!(
         end
         filter!(!isempty, var_sccs)
         merge!(dummy_sub, state.analytical_derivatives)
-        @set! sys.schedule = MTKBase.Schedule(var_sccs, dummy_sub)
+        @reset sys.schedule = MTKBase.Schedule(var_sccs, dummy_sub)
     end
     if MTKBase.has_isscheduled(sys)
-        @set! sys.isscheduled = true
+        @reset sys.isscheduled = true
     end
     return sys
 end
@@ -1732,7 +1732,7 @@ function (alg::DefaultReassembleAlgorithm)(state::TearingState,
         sys = MTKBase.with_reversible_transformation(sys, InlineLinsolveTransformation)
     end
     sys = SU.setmetadata(sys, InlineLinearSystemsMetadata, inline_blocks)
-    @set! sys.tearing_state = state
+    @reset sys.tearing_state = state
     state.sys = sys
     return MTKBase.invalidate_cache!(sys)
 end

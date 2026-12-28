@@ -16,7 +16,7 @@ function StateSelection.var_derivative!(ts::TearingState, v::Int)
     push!(ts.always_present, ts.always_present[v])
     mm = ts.mm
     if mm !== nothing
-        @set! mm.ncols += 1
+        @reset mm.ncols += 1
         ts.mm = mm
     end
     return var_diff
@@ -79,7 +79,7 @@ function StateSelection.eq_derivative!(ts::TearingState, ieq::Int; kwargs...)
     mm = ts.mm
     if mm !== nothing
         # Regardless of what we do, an additional equation is added to the system
-        @set! mm.nparentrows += 1
+        @reset mm.nparentrows += 1
         # Remember to set back into `ts`
         ts.mm = mm
 
@@ -471,7 +471,7 @@ function StateSelection.rm_eqs_vars!(
         deleteat!(state.eqs_source, eqs_to_rm)
     end
 
-    @set! sys.eqs = eqs
+    @reset sys.eqs = eqs
     state.sys = sys
 
     return old_to_new_eq, old_to_new_var

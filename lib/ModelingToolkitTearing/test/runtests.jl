@@ -11,7 +11,7 @@ import StateSelection
 using ModelingToolkit: t_nounits as t, D_nounits as D
 import SymbolicUtils as SU
 using SymbolicUtils: unwrap
-using Setfield
+using Accessors
 using ForwardDiff
 using LinearAlgebra
 import ModelingToolkitBase as MTKBase
@@ -321,7 +321,7 @@ end
     @named sys = System([x + y + z ~ 0])
     ts = TearingState(sys)
     # Artificially remove symbolic incidence
-    @set! ts.sys.eqs = [0 ~ -x]
+    @reset ts.sys.eqs = [0 ~ -x]
     ts.structure.solvable_graph = BipartiteGraph(1, 3)
     to_rm = Int[]
     coeffs = Int[]
