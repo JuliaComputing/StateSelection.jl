@@ -235,7 +235,7 @@ function TearingState(sys::System, source_info::Union{Nothing, MTKBase.EquationS
         end
         eqs = MTKBase.flatten_equations(equations(sys))
         init_eqs = MTKBase.flatten_equations(initialization_equations(sys))
-        @set! sys.initialization_eqs = init_eqs
+        @reset sys.initialization_eqs = init_eqs
     end
     any_array_eqs = false
     original_eqs = copy(eqs)
@@ -545,9 +545,9 @@ function TearingState(sys::System, source_info::Union{Nothing, MTKBase.EquationS
         end
     end
 
-    @set! sys.eqs = eqs
-    @set! sys.bindings = new_binds
-    @set! sys.initial_conditions = new_ics
+    @reset sys.eqs = eqs
+    @reset sys.bindings = new_binds
+    @reset sys.initial_conditions = new_ics
 
     eq_to_diff = StateSelection.DiffGraph(nsrcs(graph))
 
@@ -855,16 +855,16 @@ function scalarize_tearing_state_eqs!(ts::TearingState)
         end
     end
     init_eqs = MTKBase.flatten_equations(arr_init_eqs)
-    @set! sys.initialization_eqs = init_eqs
-    @set! sys.eqs = new_eqs
+    @reset sys.initialization_eqs = init_eqs
+    @reset sys.eqs = new_eqs
     ts.sys = sys
     ts.original_eqs = new_orig
     ts.eqs_source = new_sources
     ts.init_eqs_source = new_init_sources
 
     structure = ts.structure
-    @set! structure.graph = complete(graph)
-    @set! structure.eq_to_diff = StateSelection.DiffGraph(nsrcs(structure.graph))
+    @reset structure.graph = complete(graph)
+    @reset structure.eq_to_diff = StateSelection.DiffGraph(nsrcs(structure.graph))
     ts.structure = structure
 
     return ts
@@ -1222,7 +1222,7 @@ function shift_discrete_system(ts::TearingState)
             eqs[i], discmap; filterer = Symbolics.FPSubFilterer{Union{Sample, Hold, Pre}}()))
     end
 
-    @set! ts.sys.eqs = eqs
-    @set! ts.fullvars = fullvars
+    @reset ts.sys.eqs = eqs
+    @reset ts.fullvars = fullvars
     return ts
 end

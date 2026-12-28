@@ -481,7 +481,7 @@ end
 
 function force_var_to_zero!(structure::SystemStructure, ils::SparseMatrixCLIL, v::Int)
     (; graph, solvable_graph, eq_to_diff) = structure
-    @set! ils.nparentrows += 1
+    @reset ils.nparentrows += 1
     push!(ils.nzrows, ils.nparentrows)
     push!(ils.row_cols, [v])
     push!(ils.row_vals, [convert(eltype(ils), 1)])

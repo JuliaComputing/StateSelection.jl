@@ -12,7 +12,7 @@ using Moshi.Match: @match
 using Moshi.Data: @data
 import Moshi
 using OrderedCollections
-using Setfield: @set!, @set
+using Accessors: @reset, @set
 using Graphs
 import SciMLBase
 import SymbolicIndexingInterface as SII
@@ -149,9 +149,9 @@ function MTKBase.reverse_transformation(sys, ::Type{InlineLinsolveTransformation
     dvs = [unknowns(sys); collect(additional_vars)]
 
     newsys = @set sys.observed = obseqs
-    @set! newsys.eqs = eqs
-    @set! newsys.unknowns = dvs
-    @set! newsys.schedule = sched
+    @reset newsys.eqs = eqs
+    @reset newsys.unknowns = dvs
+    @reset newsys.schedule = sched
 
     MTKBase.store_to_mutable_cache!(sys, InlineLinsolveTransformation, newsys)
 
