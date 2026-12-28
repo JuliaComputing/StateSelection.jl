@@ -527,23 +527,28 @@ function TearingState(sys::System, source_info::Union{Nothing, MTKBase.EquationS
     end
     new_binds = copy(parent(bindings(sys)))
     new_ics = copy(initial_conditions(sys))
+    # Storing an element rebuilds its whole array, so the elements of an array are buffered.
+    bind_buffers = Dict{SymbolicT, Array{SymbolicT}}()
+    ic_buffers = Dict{SymbolicT, Array{SymbolicT}}()
     for var in dvs
         arr, isidx = MTKBase.split_indexed_var(var)
         if isidx
-            if haskey(new_binds, arr)
-                MTKBase.write_possibly_indexed_array!(
-                    new_binds, var, MTKBase.COMMON_NOTHING, MTKBase.COMMON_NOTHING
-                )
+            vals, buffers = haskey(new_binds, arr) ? (new_binds, bind_buffers) : (new_ics, ic_buffers)
+            if haskey(vals, arr)
+                MTKBase.write_observed!(vals, buffers, var, MTKBase.COMMON_NOTHING)
             else
                 MTKBase.write_possibly_indexed_array!(
-                    new_ics, var, MTKBase.COMMON_NOTHING, MTKBase.COMMON_NOTHING
+                    vals, var, MTKBase.COMMON_NOTHING, MTKBase.COMMON_NOTHING
                 )
             end
         else
-            delete!(new_binds, arr)
-            delete!(new_ics, arr)
+            for vals in (new_binds, new_ics, bind_buffers, ic_buffers)
+                delete!(vals, arr)
+            end
         end
     end
+    MTKBase.flush_observed_buffers!(new_binds, bind_buffers)
+    MTKBase.flush_observed_buffers!(new_ics, ic_buffers)
 
     @reset sys.eqs = eqs
     @reset sys.bindings = new_binds

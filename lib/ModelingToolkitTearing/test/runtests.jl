@@ -653,6 +653,8 @@ end
     @named sys = System([D(x[1]) ~ x[1]], t, [x], []; initial_conditions = [x => ones(5)])
     ts = TearingState(sys)
     @test haskey(initial_conditions(ts.sys), x)
+    # only the element that is an unknown keeps its value
+    @test SU.unwrap_const.(collect(initial_conditions(ts.sys)[x])) == [1.0; fill(nothing, 4)]
 end
 
 struct EnforcedInputClockOp <: Symbolics.Operator
