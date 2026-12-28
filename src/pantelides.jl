@@ -79,8 +79,12 @@ function pantelides!(state::TransformationState; finalize = true, maxiters = 800
         1:neqs′)
 
     varwhitelist = computed_highest_diff_variables(state.structure, varfilter)
+    added_vars = Int[]
 
-    if nnonemptyeqs > count(varwhitelist)
+    # Differentiated equations may introduce derivatives of known quantities (e.g. inputs)
+    # as variables, which are counted as well.
+    known = known_variable_incidence(state)
+    if nnonemptyeqs > count(varwhitelist) + length(known)
         throw(InvalidSystemException("System is structurally singular"))
     end
 
@@ -127,6 +131,15 @@ function pantelides!(state::TransformationState; finalize = true, maxiters = 800
                 neqs += 1
                 eq_derivative!(state, eq; kw...)
             end
+            # A differentiated equation may contain variables that are not derivatives of
+            # variables of the structure, e.g. derivatives of inputs, which are not
+            # variables. These are added by `eq_derivative!` as highest-order variables.
+            while nvars < nv(var_to_diff)
+                nvars += 1
+                push!(var_eq_matching, unassigned)
+                push!(varwhitelist, varfilter(nvars))
+                push!(added_vars, nvars)
+            end
 
             for var in eachindex(vcolor)
                 vcolor[var] || continue
@@ -140,9 +153,49 @@ function pantelides!(state::TransformationState; finalize = true, maxiters = 800
             error("maxiters=$maxiters reached! File a bug report if your system has a reasonable index (<100), and you are using the default `maxiters`. Try to increase the maxiters by `pantelides(sys::ODESystem; maxiters=1_000_000)` if your system has an incredibly high index and it is truly extremely large.")
     end # for k in 1:neqs′
 
+    isempty(known) || check_undetermined_variables(state, var_eq_matching, varwhitelist, added_vars)
+
     finalize && for var in 1:ndsts(graph)
         varwhitelist[var] && continue
         var_eq_matching[var] = unassigned
     end
     return var_eq_matching
+end
+
+"""
+    check_undetermined_variables(state, var_eq_matching, varwhitelist, added_vars)
+
+Throw an `InvalidSystemException` if index reduction of a system with known quantities that
+are not variables of its structure (see [`known_variable_incidence`](@ref)) introduces
+derivatives of them and leaves highest-order variables that no equation determines. `added_vars` are the variables that the
+differentiation of equations introduced, i.e. the derivatives of known quantities; the
+consistency check before index reduction cannot count them.
+"""
+function check_undetermined_variables(state::TransformationState, var_eq_matching, varwhitelist, added_vars)
+    # Without introduced derivatives, undetermined variables are diagnosed by the checks
+    # after index reduction.
+    isempty(added_vars) && return nothing
+    var_to_diff = state.structure.var_to_diff
+    introduced = Int[]
+    for v in added_vars
+        while v !== nothing
+            push!(introduced, v)
+            v = var_to_diff[v]
+        end
+    end
+    unique!(introduced)
+    undetermined = findall(v -> varwhitelist[v] && var_eq_matching[v] === unassigned,
+        eachindex(varwhitelist))
+    isempty(undetermined) && return nothing
+    names(idxs) = get_fullvars(state)[idxs]
+    io = IOBuffer()
+    println(io, "Index reduction differentiated equations that contain inputs and \
+        introduced the derivatives")
+    Base.print_array(io, names(introduced))
+    println(io, "\nwhich are unknowns of the system. The equations do not determine the \
+        variables")
+    Base.print_array(io, names(undetermined))
+    println(io, "\nThe derivatives of the inputs that index reduction introduces must be \
+        determined by the equations of the system.")
+    throw(InvalidSystemException(String(take!(io))))
 end
