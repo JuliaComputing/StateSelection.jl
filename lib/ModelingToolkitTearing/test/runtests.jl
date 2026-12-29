@@ -590,6 +590,13 @@ end
     @test_nowarn mtkcompile(sys)
 end
 
+@testset "The order of the unknowns doesn't depend on the order of the equations" begin
+    @variables x(t)[1:200]
+    eqs = [D(x[i]) ~ x[201 - i] - x[i] for i in 1:200]
+    order(eqs) = unknowns(mtkcompile(System(eqs, t; name = :sys)))
+    @test isequal(order(eqs), order(reverse(eqs)))
+end
+
 @testset "Initialization equations are scalarized in `mtkcompile`" begin
     @variables x(t)[1:2]
     @mtkcompile sys = System([D(x) ~ x], t; initialization_eqs = [x.^2 ~ 2ones(2)])
