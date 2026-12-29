@@ -486,7 +486,7 @@ function infer_clocks!(ci::ClockInference)
 
     (; must_be_discrete) = infer_equation
     clock_partitions = Graphs.connected_components(inference_graph)
-    all_clocks = Set{TimeDomain}()
+    all_clocks = OrderedSet{TimeDomain}()
     for partition in clock_partitions
         clockidxs = findall(Base.Fix2(Moshi.Data.isa_variant, ClockVertex.Clock), partition)
         has_integer_sequence = any(

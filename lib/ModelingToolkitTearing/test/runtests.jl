@@ -104,6 +104,25 @@ end
     @test all(isequal(Clock(1 // 10)), ci.var_domain)
 end
 
+@testset "Clock inference lists clocks in the order of their equations" begin
+    # The order of the clocks in a `Set` follows their hashes, not the
+    # equations. Use enough clocks that this order is almost never the
+    # order of the equations.
+    dts = [7, 2, 5, 1, 8, 3, 6, 4] .// 10
+    clocks = [Clock(dt) for dt in dts]
+    @variables x(t)[1:length(clocks)]
+    eqs = map(enumerate(clocks)) do (i, clock)
+        k = ShiftIndex(clock)
+        x[i](k) ~ x[i](k - 1) + 1
+    end
+    @named sys = System(eqs, t)
+    ts = TearingState(sys; sort_eqs = false)
+    ci = MTKTearing.ClockInference(ts)
+    MTKTearing.infer_clocks!(ci)
+    @test isequal(ci.all_clocks, clocks)
+    @test isequal(ci.all_clocks, unique(ci.eq_domain))
+end
+
 @testset "non-unit integer coefficients are considered solvable" begin
     # https://github.com/SciML/ModelingToolkit.jl/issues/4322
     @variables x(t) y(t)
