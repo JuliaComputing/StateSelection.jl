@@ -346,6 +346,40 @@ end
     ) reassemble_alg = MTKTearing.DefaultReassembleAlgorithm(; inline_linear_sccs = true)
 end
 
+# https://github.com/JuliaComputing/StateSelection.jl/issues/165
+@testset "Inline linear SCCs are linear in all of their variables jointly" begin
+    @variables x(t) y(t) z(t) w(t)[1:2]
+    ralg(limit) = MTKTearing.DefaultReassembleAlgorithm(;
+        inline_linear_sccs = true, analytical_linear_scc_limit = limit
+    )
+
+    # Linear in each variable of the SCC on its own, but not in all of them together
+    nonlinear = [
+        [D(x) ~ -x, y * z + y ~ x, y + z ~ 2],
+        [D(x) ~ -x, z * sin(y) + z ~ x, y + z ~ 2],
+        [D(x) * D(y) + D(x) ~ -x, D(x) + D(y) ~ 2 - y],
+        # The coefficient of `y` contains `w[1]` only through the whole array `w`
+        [D(x) ~ -x, norm(w) * y + y ~ x, y + w[1] ~ 2, w[2] + 3w[1] + y ~ x],
+    ]
+    @testset "nonlinear case $i, limit = $limit" for (i, eqs) in enumerate(nonlinear), limit in (0, 3)
+        sys = mtkcompile(System(eqs, t; name = :sys); reassemble_alg = ralg(limit))
+        refsys = mtkcompile(System(eqs, t; name = :sys))
+        @test isequal(equations(sys), equations(refsys))
+        @test isequal(observed(sys), observed(refsys))
+    end
+
+    # Coefficients may contain variables from outside the SCC, including other elements of
+    # an array that has an element in the SCC
+    linear = [
+        [D(x) ~ -x, x * y + z ~ x, y + z ~ 2],
+        [D(w[1]) ~ -w[1], w[1] * w[2] + z ~ 1, w[2] + z ~ 2],
+    ]
+    @testset "linear case $i, limit = $limit" for (i, eqs) in enumerate(linear), limit in (0, 3)
+        sys = mtkcompile(System(eqs, t; name = :sys); reassemble_alg = ralg(limit))
+        @test length(unknowns(sys)) == 1
+    end
+end
+
 @testset "`system_subset(::SystemStructure)` subsets `.state_priorities`" begin
     @variables x(t) y(t) [state_priority = 2] z(t) [state_priority = 5]
     @named sys = System([D(x) ~ x, D(y) ~ y, D(z) ~ z], t)
