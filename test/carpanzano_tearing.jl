@@ -59,3 +59,46 @@ end
         @test var_eq_matching[3] isa Int
     end
 end
+
+@testset "Explicit solve across nonlinear singletons" begin
+    # Residual f(x) = 0 and definition x = g(y), with only the latter solvable for x.
+    for (residual, definition) in ((1, 2), (2, 1))
+        graph = BipartiteGraph(2, 2)
+        solvable = BipartiteGraph(2, 2)
+        add_edge!(graph, residual, 1)
+        add_edge!(graph, definition, 1)
+        add_edge!(graph, definition, 2)
+        add_edge!(solvable, definition, 1)
+        structure = TestSystemStructure(graph, solvable, DiffGraph(2, true), DiffGraph(2, true))
+
+        for alg in (DummyDerivativeTearing(), ModiaTearing())
+            result, _ = alg(structure)
+            @test result.var_eq_matching[1] == definition
+            @test result.var_eq_matching[2] === unassigned
+            @test result.full_var_eq_matching[2] == residual
+            @test invview(result.full_var_eq_matching)[definition] == 1
+            @test result.var_sccs == [[1, 2]]
+        end
+
+        result, _ = StateSelection.CarpanzanoTearing(; isder = isequal(1))(structure)
+        @test result.var_sccs == [[1], [2]]
+
+        add_edge!(solvable, residual, 1)
+        result, _ = DummyDerivativeTearing()(structure)
+        @test result.var_eq_matching[1] == residual
+        @test result.var_sccs == [[1], [2]]
+    end
+
+    # Moving y before z in f(x) = 0, z = h(x), x = g(y, z) would create a cycle.
+    graph = BipartiteGraph(3, 3)
+    solvable = BipartiteGraph(3, 3)
+    for eq in 1:3, var in 1:eq
+        add_edge!(graph, eq, var)
+    end
+    add_edge!(solvable, 2, 2)
+    add_edge!(solvable, 3, 1)
+    structure = TestSystemStructure(graph, solvable, DiffGraph(3, true), DiffGraph(3, true))
+    result, _ = DummyDerivativeTearing()(structure)
+    @test result.var_sccs == [[1], [2], [3]]
+    @test collect(result.var_eq_matching) == [unassigned, 2, unassigned]
+end

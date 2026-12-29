@@ -97,9 +97,7 @@ function tear_graph_modia(structure::SystemStructure, isder::F = nothing,
     # non-solvability, a maximal matching on the original graph will give us an
     # optimal assignment. However, even with cycles, we can use the maximal matching
     # to give us a good starting point for a good matching and then proceed to
-    # reverse edges in each scc to improve the solution. Note that it is possible
-    # to have optimal solutions that cannot be found by this process. We will not
-    # find them here [TODO: It would be good to have an explicit example of this.]
+    # reverse edges in each tearing block to improve the solution.
 
     (; graph, solvable_graph) = structure
     varpriority = has_state_priorities(structure) ?
@@ -111,7 +109,7 @@ function tear_graph_modia(structure::SystemStructure, isder::F = nothing,
         max(length(var_eq_matching),
             maximum(x -> x isa Int ? x : 0, var_eq_matching, init = 0)))
     full_var_eq_matching = copy(var_eq_matching)
-    var_sccs = find_var_sccs(graph, var_eq_matching)
+    var_sccs = tearing_blocks(structure, var_eq_matching, isder)
     vargraph = DiCMOBiGraph{true}(graph)
     # Inlining `IncrementalCycleTracker(vargraph; dir = :in)` because calling it
     # directly doesn't infer.
