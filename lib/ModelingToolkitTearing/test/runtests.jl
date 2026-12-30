@@ -822,6 +822,7 @@ end
         [D(x) + 0.5D(y) ~ y - x, D(y) + 0.5D(x) ~ x - y],
         [sum(A[i, j] * D(z[j]) for j in 1:3) ~ -z[i] + z[mod1(i + 1, 3)]^2 for i in 1:3],
         [D(x) ~ b, a + 0.5b ~ 0, 0.3a - b ~ cos(x)],
+        [(1 + x^2) * D(x) ~ -x, (1 + y^2) * D(y) ~ D(x) - y],
     ]
     # `analytical_linear_scc_limit = 0` sends blocks larger than 1x1 through `LinearSolve`
     @testset "case $i, analytical_linear_scc_limit = $limit" for (i, eqs) in enumerate(cases), limit in (0, 2)
