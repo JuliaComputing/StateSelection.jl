@@ -938,6 +938,11 @@ function get_linear_scc_linsol(state::TearingState, alg_eqs::Vector{Int},
         b[eqidx] = subber(resid)
     end
 
+    # `lex` only checks linearity in one variable at a time. In `x * y`, the coefficient of
+    # `x` is `y`, so the SCC is nonlinear if a coefficient contains any of the variables
+    # being solved for. An array used whole, as in `norm(x)`, contains all of its elements.
+    linsys_vars = Set{SymbolicT}(vars[vars_mask])
+    union!(linsys_vars, map(first ∘ MTKBase.split_indexed_var, vars[vars_mask]))
     for (varidx, var) in enumerate(vars)
         vars_mask[varidx] || continue
         lex = MTKBase.get_linear_expander_for!(sys, var, true)
@@ -946,6 +951,7 @@ function get_linear_scc_linsol(state::TearingState, alg_eqs::Vector{Int},
             Graphs.has_edge(graph, BipartiteEdge(alg_eqs[eqidx], alg_vars[varidx])) || continue
             p, q, islinear = lex(resid)
             islinear || return nothing
+            _contains_any(p, linsys_vars) && return nothing
             if !SU._iszero(p)
                 # We're iterating in increasing `varidx` (column index) so we can just `push!`
                 push!(A.row_cols[eqidx], varidx)
@@ -1054,6 +1060,27 @@ function get_linear_scc_linsol(state::TearingState, alg_eqs::Vector{Int},
     state.sys = sys
 
     return (INLINE_LINEAR_SCC_OP(A, b), eqs_mask, vars_mask)
+end
+
+"""
+    $TYPEDSIGNATURES
+
+Whether `ex` contains any of `vars`. If `vars` has an array `x`, `x[1]` does not count as
+containing it.
+"""
+function _contains_any(ex::SymbolicT, vars::Set{SymbolicT})
+    return SU.query(in(vars), ex; recurse = x -> iscall(x) && !_is_array_variable_element(x))
+end
+
+"""
+    $TYPEDSIGNATURES
+
+Whether `ex` is an array variable indexed with constants, such as `x[1]`.
+"""
+function _is_array_variable_element(ex::SymbolicT)
+    iscall(ex) && operation(ex) === getindex || return false
+    arr, idxs = Iterators.peel(arguments(ex))
+    return SU.default_is_atomic(arr) && all(SU.isconst, idxs)
 end
 
 function __reduce_linear_system!(A::StateSelection.CLIL.SparseMatrixCLIL{Num, Int}, b::Vector{SymbolicT}, var_eq_matching::StateSelection.VarEqMatchingT, alg_eqs::Vector{Int}, alg_vars::Vector{Int}, eqs_mask::BitVector, vars_mask::BitVector)
