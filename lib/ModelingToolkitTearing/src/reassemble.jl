@@ -469,6 +469,7 @@ function generate_system_equations!(state::TearingState, neweqs::Vector{Equation
     # If the graph disagrees with symbolic incidence at any point during the execution of
     # this function, then there is some invalid operation happening on the graph.
     digraph = DiCMOBiGraph{false}(graph, var_eq_matching)
+    block_incidence = Dict{Int, Vector{Int}}()
     for (i, scc) in enumerate(var_sccs)
         # `scc_idx` is the index of the SCC currently being processed; captured here because
         # inner loops below rebind `i`.
@@ -503,6 +504,9 @@ function generate_system_equations!(state::TearingState, neweqs::Vector{Equation
             # `Const`-wrapped vector instead, which is not reported.
             block_vars = Vector{SymbolicT}(nothing, length(_vscc))
             new_incidence = map(Base.Fix1(getindex, var_to_idx), collect(Symbolics.get_variables(linsol, fullvars)))::Vector{Int}
+            for v in copy(new_incidence)
+                haskey(block_incidence, v) && union!(new_incidence, block_incidence[v])
+            end
             for (j, (ieq, iv)) in enumerate(zip(_escc, _vscc))
                 ∫iv = diff_to_var[iv]
                 rhs = linsol[j]
@@ -540,6 +544,7 @@ function generate_system_equations!(state::TearingState, neweqs::Vector{Equation
                         # Unlike `D(x)` above, `var` is not added to `total_sub`, so the
                         # equations that use it still refer to it: keep the edge to `iv`.
                     end
+                    block_incidence[iv] = new_incidence
                     push!(eq_generator.solved_eqs, eq)
                     push!(eq_generator.solved_vars, iv)
                     block_vars[j] = var
