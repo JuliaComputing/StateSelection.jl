@@ -933,9 +933,8 @@ function sort_fullvars(fullvars::Vector{SymbolicT}, dervaridxs::Vector{Int}, var
     end
     new_fullvars = collect(sorted_fullvars)
     sortperm = indexin(new_fullvars, fullvars)
-    fullvars = new_fullvars
     var_types = var_types[sortperm]
-    return fullvars, var_types
+    return new_fullvars, var_types
 end
 
 function build_var_to_diff(fullvars::Vector{SymbolicT}, ndervars::Int, var2idx::Dict{SymbolicT, Int}, @nospecialize(iv::Union{SymbolicT, Nothing}))
