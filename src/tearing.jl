@@ -4,6 +4,8 @@ function contract_variables(graph::BipartiteGraph, var_eq_matching::Matching,
 
     # Update bipartite graph
     var_deps = map(1:ndsts(graph)) do v
+        # only looked up for eliminated variables
+        var_rename[v] == 0 || return eltype(var_rename)[]
         [var_rename[v′]
          for v′ in neighborhood(dig, v, Inf; dir = :in) if var_rename[v′] != 0]
     end
