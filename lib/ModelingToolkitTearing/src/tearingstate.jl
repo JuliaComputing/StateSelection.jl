@@ -591,7 +591,7 @@ function __get_expression_sort_key!(
     @match expr begin
         # Use `0` as the rank for constants
         BSImpl.Const(; val)  => if val isa Real
-            return [(0, convert(Float64, val), 1.0)]
+            return [(0, convert(Float64, val)::Float64, 1.0)]
         else
             return eltype(EquationSortKeyT)[]
         end
@@ -612,7 +612,7 @@ function __get_expression_sort_key!(
                         append!(result, arg_k)
                         continue
                     end
-                    v = convert(Float64, v)
+                    v = convert(Float64, v)::Float64
                     for t in arg_k
                         push!(result, (t[1], t[2] * v, t[3]))
                     end
@@ -620,7 +620,7 @@ function __get_expression_sort_key!(
                 end
             else
                 if coeff isa Real
-                    cf = convert(Float64, coeff)
+                    cf = convert(Float64, coeff)::Float64
                 else
                     cf = 1.0
                 end
@@ -631,7 +631,7 @@ function __get_expression_sort_key!(
                         append!(result, arg_k)
                         continue
                     end
-                    v = convert(Float64, v)
+                    v = convert(Float64, v)::Float64
                     for t in arg_k
                         push!(result, (t[1], abs(t[2]) ^ v * cf, t[3] + v))
                     end
@@ -649,7 +649,7 @@ function __get_expression_sort_key!(
                 base_key = get_expression_sort_key!(cache, args[1], var2idx, canonical_ranks)
                 @match args[2] begin
                     BSImpl.Const(; val) => if val isa Real
-                        v = convert(Float64, val)
+                        v = convert(Float64, val)::Float64
                         return map(k -> (k[1], abs(k[2]) ^ v, k[3] + v), base_key)
                     else
                         length(base_key) > 100 && return base_key
