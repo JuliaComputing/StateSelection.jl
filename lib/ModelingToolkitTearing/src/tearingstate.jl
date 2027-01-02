@@ -742,7 +742,7 @@ function canonical_sort_key(v::SymbolicT)
     @match x begin
         BSImpl.Term(; f, args) && if f === getindex end => begin
             for i in Iterators.drop(args, 1)
-                ival = SU.isconst(i) ? manual_dispatch_is_small_int(unwrap_const(i))::Int : 0
+                ival = SU.isconst(i) ? Int(unwrap_const(i))::Int : 0
                 push!(idxs, ival)
             end
             x = args[1]
