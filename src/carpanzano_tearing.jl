@@ -194,7 +194,7 @@ function (alg::CarpanzanoTearing)(structure::SystemStructure)
     )
 
     full_var_eq_matching = copy(var_eq_matching)
-    var_sccs = find_var_sccs(graph, var_eq_matching)
+    var_sccs = tearing_blocks(structure, var_eq_matching, isder)
 
     # Exact matching of pure integer-linear SCCs is only implemented for
     # continuous systems.

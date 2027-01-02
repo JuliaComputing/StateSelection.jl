@@ -271,6 +271,40 @@ const MatchingT{T} = Matching{T, Vector{Union{T, Int}}}
 const MatchedVarT = Union{Unassigned, SelectedState}
 const VarEqMatchingT = MatchingT{MatchedVarT}
 
+function tearing_blocks(structure, matching, isder)
+    (; graph, solvable_graph) = structure
+    blocks = find_var_sccs(graph, matching)
+    pending = nothing
+    merged = false
+    for (i, block) in pairs(blocks)
+        length(block) == 1 || continue
+        v = only(block)
+        eq = matching[v]
+        eq isa Int || continue
+        solvable = 𝑠neighbors(solvable_graph, eq)
+        v in solvable && continue
+        isder !== nothing && isder(v) && continue
+
+        # For f(x) = 0, x = g(y), neither singleton can solve its own variable.
+        # Move y next to x only when x is its sole dependency, preserving block order.
+        pending === nothing && (pending = zeros(Int, length(matching)))
+        if length(solvable) == 1 && length(𝑠neighbors(graph, eq)) == 2
+            x = only(solvable)
+            j = pending[x]
+            if j != 0
+                push!(blocks[j], v)
+                pending[x] = 0
+                empty!(block)
+                merged = true
+                continue
+            end
+        end
+        pending[v] = i
+    end
+    merged && filter!(!isempty, blocks)
+    return blocks
+end
+
 """
     $TYPEDEF
 
@@ -289,15 +323,14 @@ struct TearingResult
     """
     var_eq_matching::VarEqMatchingT
     """
-    The variable-equation matching prior to tearing. This is the maximal matching used to
-    compute `var_sccs` (see below). For generating the torn system, `var_eq_matching` is
-    the source of truth. This should only be used to identify algebraic equations in each
-    SCC.
+    The matching completed with the residual equations in each block. A residual may
+    depend on its iteration variable only through a solved variable. Use this matching
+    to identify the equations in a block and `var_eq_matching` for the actual solves.
     """
     full_var_eq_matching::VarEqMatchingT
     """
-    The partitioning of variables into strongly connected components (SCCs). The SCCs are
-    sorted in dependency order, so each SCC depends on variables in previous SCCs.
+    The tearing blocks in dependency order. A block can combine two singleton SCCs
+    when an explicit solve crosses their boundary.
     """
     var_sccs::Vector{Vector{Int}}
 end
